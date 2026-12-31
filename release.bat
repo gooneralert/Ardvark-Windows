@@ -55,7 +55,8 @@ rem ---- Stop a running Ardvark (it locks the exe the build writes) ----
 echo [*] Stopping a running Ardvark...
 taskkill /F /IM ardvark.exe >nul 2>nul
 rem The backend copy unpacked by the app is named ardvark-backend-<hash>.exe.
-taskkill /F /IM ardvark-backend-*.exe >nul 2>nul
+rem taskkill does not take wildcards, so PowerShell stops those.
+powershell -NoProfile -Command "Get-Process -Name 'ardvark-backend-*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue" >nul 2>nul
 ping -n 2 127.0.0.1 >nul
 
 rem ---- Build the release exe ----
