@@ -474,3 +474,17 @@ length + 12 prefix bytes in one call (`matchKey` with a shared sharded
 `TextCache`), non-table `blockSig` hashes 8-byte words, and progress is fed
 from an atomic page counter. Windows still has no mac `requireAll`/`matchOnly`
 (Fisch min-bar) setgc mode; keep the `bucket` path when porting setgc.cpp.
+
+Phantom Forces loading bar (Windows-only fix after the v1.0.10 test, where the
+bar sat at 99%): a rebuild scan now fills 0..70% of the bar, then
+`validateAndWrite()` fills 70..99% from the hits it checks and the dead tables
+it rescans, and `finish()` sets 100%. Fresh recoil roots are zeroed within a
+20 ms slice per pass (`kFreshZeroSlice`), so a big recoil set is spread over a
+few passes instead of stalling one pass and its bar. `incremental()` follows
+Actor VM additions/removals in `globals()` instead of forcing a full rebuild
+(and restarting the bar) on every VM change, setting `needText` so new pages
+are matched. `Progress` stores the time of its last update (`stamp`,
+`stalled()`); `pfmods::state()` and `unlockkills::status()` report the bar as
+not applying after `Progress::kStallMs` (10 s) without any progress, so a
+pass that stops updating can never leave the bar stuck at 99%; /pfmods/state
+carries a `stalled` flag for that state so a report needs no logs.

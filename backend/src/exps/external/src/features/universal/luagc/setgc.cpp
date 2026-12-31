@@ -1131,6 +1131,14 @@ int scanTable(Sink& sink, const std::vector<Item>& items, uptr tableAddr, uptr p
     return found;
 }
 
+// Percent spans of one setgc() pass on the UI loading bar: the page scan of a
+// rebuild fills the first part, validateAndWrite() the hits and dead tables
+// the rest. The bar therefore keeps moving through the write phase after the
+// scan instead of sitting at 99% while hits are checked and written.
+constexpr int kScanHi = 70;
+constexpr int kHitsHi = 96;
+constexpr int kWriteHi = 99;
+
 void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, uptr game, Progress* progress) {
     if (progress)
         progress->reset();
@@ -1174,9 +1182,9 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
             continue;
         workPages.push_back(pg);
     }
-    // One extra step is the write phase that follows the page scan, so the bar
-    // never shows 100% before the values are written.
-    const int steps = static_cast<int>(workPages.size()) + 1;
+    // The last step is the write phase that follows the page scan, so the bar
+    // never shows the end of the scan span before the values are written.
+    const int64_t steps = static_cast<int64_t>(workPages.size()) + 1;
 
     // The scan is dominated by small reads and block hashing, so the pages are
     // split over a few workers. Each worker fills its own hit sink and key
@@ -1189,7 +1197,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
     if (workers < 1)
         workers = 1;
     std::atomic<size_t> nextPage{0};
-    std::atomic<int> donePages{0};
+    std::atomic<int64_t> donePages{0};
     std::vector<ScanSink> sinks;
     sinks.reserve(workers);
     for (size_t i = 0; i < workers; ++i)
@@ -1233,7 +1241,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
                 localSnaps.emplace_back(pg.addr, std::move(snap));
             }
             if (progress)
-                progress->set(donePages.fetch_add(1) + 1, steps);
+                progress->set(donePages.fetch_add(1) + 1, steps, 0, kScanHi);
         }
     };
 
@@ -1278,11 +1286,15 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
     c.needText = !allKeysKnown(c, items);
 }
 
-int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
+int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Progress* progress = nullptr) {
     int valid = 0;
     c.valueOkLast = 0;
     c.deepZeroedLast = 0;
     std::vector<uptr> deadTables;
+    int64_t totalHits = 0;
+    for (const Entry& e : c.entries)
+        totalHits += (int64_t)e.hits.size();
+    int64_t seenHits = 0;
     // Writes only when the value read with the node differs, and re-reads the
     // slot right before the write so a slot that changed meanwhile is skipped.
     // Returns 1 when the slot already holds the target, 2 when it was written,
@@ -1325,6 +1337,15 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs)
     constexpr uint64_t kDeepRefresh = 8;
     uint64_t deepSeen = 0;
     int wrote = 0;
+    // Fresh deep roots are zeroed within a small time slice per pass. A big
+    // recoil set (first scan of a place, or recoil switched back on) is then
+    // spread over a few passes instead of stalling one pass and its bar. The
+    // slice measures zeroRecoil() time only, starting at the first root, so
+    // hit validation before it does not eat the budget.
+    constexpr auto kFreshZeroSlice = std::chrono::milliseconds(20);
+    bool zeroStarted = false;
+    std::chrono::steady_clock::time_point zeroStart{};
+    int freshZeroed = 0;
     for (size_t i = 0; i < c.entries.size() && i < items.size(); ++i) {
         const Item& it = items[i];
         Entry& entry = c.entries[i];
@@ -1332,8 +1353,11 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs)
         const bool activated = !entry.active && !off;
         entry.active = !off;
         auto& hits = entry.hits;
+        const size_t hitCount = hits.size();
         size_t keep = 0;
-        for (size_t k = 0; k < hits.size(); ++k) {
+        for (size_t k = 0; k < hitCount; ++k) {
+            if (progress && (k & 511) == 511)
+                progress->set(seenHits + (int64_t)k + 1, totalHits, kScanHi, kHitsHi);
             Hit h = hits[k];
             uint8_t node[0x20];
             bool ok = readBytes(h.slot, node, sizeof(node));
@@ -1398,10 +1422,26 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs)
                 ++c.valueOkLast;
                 ++valid;
             } else if (it.deep) {
-                if (h.fresh || activated || ((deepSeen + c.deepPass) % kDeepRefresh) == 0) {
-                    h.fresh = false;
-                    c.deepZeroedLast += (uint64_t)zeroRecoil(u64(node));
+                const bool pending = h.fresh || activated;
+                bool zero = false;
+                if (pending) {
+                    if (!zeroStarted) {
+                        zeroStart = std::chrono::steady_clock::now();
+                        zeroStarted = true;
+                    }
+                    if (freshZeroed == 0 || std::chrono::steady_clock::now() - zeroStart < kFreshZeroSlice) {
+                        zero = true;
+                        ++freshZeroed;
+                        h.fresh = false;
+                    } else {
+                        // Keep it fresh so the next pass zeroes it.
+                        h.fresh = true;
+                    }
+                } else if (((deepSeen + c.deepPass) % kDeepRefresh) == 0) {
+                    zero = true;
                 }
+                if (zero)
+                    c.deepZeroedLast += (uint64_t)zeroRecoil(u64(node));
                 ++deepSeen;
                 ++valid;
             } else {
@@ -1415,13 +1455,19 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs)
             hits[keep++] = h;
         }
         hits.resize(keep);
+        seenHits += (int64_t)hitCount;
+        if (progress)
+            progress->set(std::min(seenHits, totalHits), totalHits, kScanHi, kHitsHi);
     }
     c.deepPass++;
     c.wroteLast = (uint64_t)wrote;
     c.wroteTotal += (uint64_t)wrote;
     c.deepZeroedTotal += c.deepZeroedLast;
     std::unordered_set<uptr> seen;
-    for (uptr table : deadTables) {
+    for (size_t di = 0; di < deadTables.size(); ++di) {
+        const uptr table = deadTables[di];
+        if (progress && (di & 63) == 63)
+            progress->set((int64_t)di + 1, (int64_t)deadTables.size(), kHitsHi, kWriteHi);
         if (!table || !seen.insert(table).second)
             continue;
         uint8_t b[0x30];
@@ -1433,17 +1479,26 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs)
         if (!found)
             addWatch(c, table, 0, b, nowMs);
     }
+    if (progress)
+        progress->set(1, 1, kHitsHi, kWriteHi);
     return valid;
 }
 
 int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
     if (c.globals.empty())
         return -1;
-    if (!sameGlobals(globals(), c.globals))
+    std::vector<uptr> current = globals();
+    if (current.empty())
         return -1;
-    for (uptr g : c.globals) {
-        if (!globalValid(g))
-            return -1;
+    if (!sameGlobals(current, c.globals)) {
+        // Actor VMs can appear or vanish while a place runs (Phantom Forces
+        // uses several). Follow the new list instead of rebuilding the whole
+        // cache: allPages() adds the new pages and the page scan reads them
+        // with text matching, while hits in dead tables are dropped by
+        // validateAndWrite(). A full rebuild here also restarted the PF apply
+        // bar and re-zeroed every fresh recoil root on each VM change.
+        c.globals = std::move(current);
+        c.needText = true;
     }
     const auto nowTp = std::chrono::steady_clock::now();
     if (nowTp - c.lastBfs >= std::chrono::milliseconds(1000)) {
@@ -1725,7 +1780,7 @@ int setgc(const std::vector<Item>& items, Progress* progress) {
         rebuild(*cache, items, pid, base, game, progress);
         if (cache->globals.empty())
             return 0;
-        return validateAndWrite(*cache, items, nowMs);
+        return validateAndWrite(*cache, items, nowMs, progress);
     }
     if (cache->globals.empty()) {
         if (std::chrono::steady_clock::now() - cache->lastFull < std::chrono::milliseconds(500))
@@ -1733,14 +1788,14 @@ int setgc(const std::vector<Item>& items, Progress* progress) {
         rebuild(*cache, items, pid, base, game, progress);
         if (cache->globals.empty())
             return 0;
-        return validateAndWrite(*cache, items, nowMs);
+        return validateAndWrite(*cache, items, nowMs, progress);
     }
     const int result = incremental(*cache, items, nowMs);
     if (result < 0) {
         rebuild(*cache, items, pid, base, game, progress);
         if (cache->globals.empty())
             return 0;
-        return validateAndWrite(*cache, items, nowMs);
+        return validateAndWrite(*cache, items, nowMs, progress);
     }
     return result;
 }

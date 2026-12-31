@@ -79,7 +79,8 @@ int run(bool) {
 
 Status status() {
     Status out;
-    out.applying = dApplying.load();
+    // Hide a bar whose pass stopped updating its progress (see Progress::stalled).
+    out.applying = dApplying.load() && !dProgress.stalled();
     out.percent = dProgress.percent();
     out.hits = dHits.load();
     return out;

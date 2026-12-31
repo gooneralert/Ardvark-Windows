@@ -183,7 +183,13 @@ std::string state() {
     const luagc::CacheStats st = luagc::stats(items);
     const bool unlockEnabled = config::current().unlockkills.enabled;
     const unlockkills::Status unlock = unlockkills::status();
-    const bool pfApplying = dApplying.load();
+    // A pass that stops updating its progress (a read that never returns, or a
+    // machine too slow to finish one page) must not leave the bar stuck: after
+    // Progress::kStallMs without an update the bar is reported as done. The
+    // stalled flag stays true for diagnostics in /pfmods/state until the pass
+    // moves again.
+    const bool pfStalled = dApplying.load() && dProgress.stalled();
+    const bool pfApplying = dApplying.load() && !pfStalled;
     const bool unlockApplying = unlock.applying && unlockEnabled;
     const bool applying = pfApplying || unlockApplying;
     int percent = 0;
@@ -200,6 +206,7 @@ std::string state() {
         ",\"deepZeroedLast\":" + std::to_string(st.deepZeroedLast) +
         ",\"deepZeroedTotal\":" + std::to_string(st.deepZeroedTotal) +
         ",\"applying\":" + (applying ? "true" : "false") + ",\"percent\":" + std::to_string(percent) +
+        ",\"stalled\":" + (pfStalled ? "true" : "false") +
         ",\"unlock\":{\"enabled\":" + (unlockEnabled ? "true" : "false") +
         ",\"applying\":" + (unlockApplying ? "true" : "false") +
         ",\"percent\":" + std::to_string(unlock.percent) + ",\"hits\":" + std::to_string(unlock.hits) + "},\"keys\":{";

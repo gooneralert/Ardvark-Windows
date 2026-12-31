@@ -517,21 +517,45 @@ struct Constant {
 
 // Lock-free progress of one setgc() pass for the UI loading bar, stored as a
 // 0-100 percent. While a full rebuild scan runs, set() follows the scanned
-// page count; finish() marks the pass complete. One atomic keeps the read
-// consistent at 100%.
+// page count over the first span; validateAndWrite() then follows the hits it
+// checks over the rest, so the bar moves through the write phase too instead
+// of sitting at 99%. finish() marks the pass complete. stamp is the time of
+// the last update, so a status request can hide a bar whose pass stopped
+// moving.
 struct Progress {
     std::atomic<int> value{0};
+    std::atomic<int64_t> stamp{0};
+    static constexpr int64_t kStallMs = 10000;
+    static int64_t nowMs() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void touch() {
+        stamp.store(nowMs(), std::memory_order_relaxed);
+    }
     void reset() {
         value.store(0, std::memory_order_relaxed);
+        touch();
     }
     void finish() {
         value.store(100, std::memory_order_relaxed);
+        touch();
     }
-    void set(int done, int total) {
-        value.store(total > 0 ? std::clamp(done * 100 / total, 0, 99) : 0, std::memory_order_relaxed);
+    // Maps done/total into the lo..hi percent span. The defaults keep the
+    // 0..99 page-scan span of the mac build.
+    void set(int64_t done, int64_t total, int lo = 0, int hi = 99) {
+        int64_t pct = lo;
+        if (total > 0)
+            pct = lo + (hi - lo) * done / total;
+        value.store((int)std::clamp<int64_t>(pct, lo, hi), std::memory_order_relaxed);
+        touch();
     }
     int percent() const {
         return value.load(std::memory_order_relaxed);
+    }
+    // True when no update arrived for longer than a pass should take.
+    bool stalled() const {
+        return nowMs() - stamp.load(std::memory_order_relaxed) > kStallMs;
     }
 };
 
