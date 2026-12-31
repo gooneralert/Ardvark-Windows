@@ -286,7 +286,12 @@ namespace Offsets {
     }
 
     namespace FakeDataModel {
-        inline constexpr uintptr_t Pointer = 0x93ecdf0; // dump votes: 0x93ecdf0 x5, 0x940f410 x2 -> 0x93ecdf0 - verify
+        // 0x940f410 holds the game DataModel. 0x93ecdf0 is the Roblox app's
+        // home-menu DataModel ("LuaApp", place id 0): it stays in memory when
+        // a game starts, next to the game, and is not the game. Dumps taken
+        // in the menu voted for it (dump votes: 0x93ecdf0 x5, 0x940f410 x2;
+        // the newest dump, from a loaded game, has 0x940f410).
+        inline constexpr uintptr_t Pointer = 0x940f410;
         inline constexpr uintptr_t RealDataModel = 0x1f8;
     }
 

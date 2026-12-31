@@ -63,9 +63,10 @@ bool hasChildren(HANDLE handle, uptr inst) {
 }
 
 // fake (DataModel vtable) -> real DataModel -> Workspace with children.
-// The dump votes picked slot 0x93ecdf0, but the live slot that holds the
-// loaded game changes with the game state (0x93ecdf0 held a DataModel with
-// Workspace = 0); every slot is checked before it is used.
+// Several .data slots pass this chain at the same time: the Roblox app keeps
+// its home-menu DataModel ("LuaApp") in memory when a game starts, next to
+// the game DataModel. isLoaded() tells the two apart, so every slot is
+// checked before it is used.
 uptr chainGame(HANDLE handle, uptr base, uptr slot) {
     const uptr fake = readQword(handle, base + slot);
     if (!memory::valid(fake))
@@ -80,6 +81,11 @@ uptr chainGame(HANDLE handle, uptr base, uptr slot) {
         return 0;
 
     return hasChildren(handle, game) ? game : 0;
+}
+
+// Only a loaded place has a place id; the home-menu DataModel has none.
+bool isLoaded(HANDLE handle, uptr game) {
+    return readQword(handle, game + Offsets::DataModel::PlaceId) != 0;
 }
 
 bool dataSection(HANDLE handle, uptr base, uptr& address, uint32_t& size) {
@@ -112,8 +118,8 @@ bool dataSection(HANDLE handle, uptr base, uptr& address, uint32_t& size) {
 }
 
 // Scan the image .data section for a FakeDataModel slot whose chain passes
-// chainGame. The live slot that holds the loaded game changes with the game
-// state, so the voted slot can be stale.
+// chainGame. A loaded game wins; a home-menu chain is kept as the fallback
+// (Roblox has no game then), so the scan only stops early for a game.
 uptr scanSlot(HANDLE handle, uptr base, uptr& game) {
     game = 0;
     uptr address = 0;
@@ -121,6 +127,8 @@ uptr scanSlot(HANDLE handle, uptr base, uptr& game) {
     if (!dataSection(handle, base, address, size))
         return 0;
 
+    uptr menuSlot = 0;
+    uptr menuGame = 0;
     constexpr uint32_t chunk = 0x10000;
     std::vector<uint8_t> buffer;
     for (uint32_t offset = 0; offset + 8 <= size; offset += chunk) {
@@ -136,17 +144,29 @@ uptr scanSlot(HANDLE handle, uptr base, uptr& game) {
                 continue;
 
             const uptr slot = (address - base) + static_cast<uptr>(offset) + i;
-            if (const uptr found = chainGame(handle, base, slot)) {
+            const uptr found = chainGame(handle, base, slot);
+            if (!found)
+                continue;
+            if (isLoaded(handle, found)) {
                 game = found;
                 return slot;
             }
+            if (!menuSlot) {
+                menuSlot = slot;
+                menuGame = found;
+            }
         }
+    }
+    if (menuSlot) {
+        game = menuGame;
+        return menuSlot;
     }
     return 0;
 }
 
 std::mutex slotLock;
 std::unordered_map<uptr, uptr> slotCache; // image base -> FakeDataModel slot
+std::unordered_map<uptr, uptr> menuProbe; // image base -> voted slot value when only the menu DataModel was found
 std::unordered_map<uptr, std::chrono::steady_clock::time_point> slotMiss; // base -> last failed scan
 std::mutex discoverLock; // one .data scan at a time
 
@@ -165,13 +185,30 @@ bool recentlyMissed(uptr base) {
 void rememberMiss(uptr base) {
     std::lock_guard hold(slotLock);
     slotCache.erase(base);
+    menuProbe.erase(base);
     slotMiss[base] = std::chrono::steady_clock::now();
 }
 
 void rememberSlot(uptr base, uptr slot) {
     std::lock_guard hold(slotLock);
     slotCache[base] = slot;
+    menuProbe.erase(base);
     slotMiss.erase(base);
+}
+
+// The home-menu DataModel is not a game. Keep it as the attachment target and
+// remember the voted slot value, so calls skip rescans until Roblox changes it.
+void rememberMenu(uptr base, uptr slot, uptr probe) {
+    std::lock_guard hold(slotLock);
+    slotCache[base] = slot;
+    menuProbe[base] = probe;
+    slotMiss[base] = std::chrono::steady_clock::now();
+}
+
+bool sameMenuProbe(uptr base, uptr probe) {
+    std::lock_guard hold(slotLock);
+    const auto found = menuProbe.find(base);
+    return found != menuProbe.end() && found->second == probe;
 }
 
 } // namespace
@@ -182,41 +219,62 @@ uptr game(HANDLE handle, uptr base) {
     if (!handle || !memory::valid(base))
         return 0;
 
+    // Both the game DataModel and the home-menu DataModel ("LuaApp", place id
+    // 0) pass chainGame while a game is loaded. A chain with a place id is the
+    // game and wins; the menu chain is only a fallback, so the backend still
+    // attaches and serves HTTP while Roblox shows the menu.
+    uptr fallback = 0;
+
     const uptr cached = cachedSlot(base);
     if (cached) {
-        if (const uptr game = chainGame(handle, base, cached))
-            return game;
+        const uptr found = chainGame(handle, base, cached);
+        if (found && isLoaded(handle, found))
+            return found;
+        if (found)
+            fallback = found;
     }
 
     const uptr voted = Offsets::FakeDataModel::Pointer;
     if (voted && voted != cached) {
-        if (const uptr game = chainGame(handle, base, voted)) {
+        const uptr found = chainGame(handle, base, voted);
+        if (found && isLoaded(handle, found)) {
             rememberSlot(base, voted);
-            return game;
+            return found;
         }
+        if (found && !fallback)
+            fallback = found;
     }
 
-    if (recentlyMissed(base))
-        return 0;
+    // Only the menu is up: the voted slot (the game slot) holds the same value
+    // as at the last scan, so do not scan .data again until Roblox fills it.
+    const uptr probe = voted ? readQword(handle, base + voted) : 0;
+    if (recentlyMissed(base) || (fallback && sameMenuProbe(base, probe)))
+        return fallback;
 
     // Single flight: concurrent callers wait for one scan and then reuse it.
     std::lock_guard hold(discoverLock);
     const uptr again = cachedSlot(base);
     if (again && again != cached) {
-        if (const uptr game = chainGame(handle, base, again))
-            return game;
+        const uptr found = chainGame(handle, base, again);
+        if (found && isLoaded(handle, found))
+            return found;
+        if (found && !fallback)
+            fallback = found;
     }
     if (recentlyMissed(base))
-        return 0;
+        return fallback;
 
     uptr foundGame = 0;
     const uptr found = scanSlot(handle, base, foundGame);
     if (!found) {
         rememberMiss(base);
-        return 0;
+        return fallback;
     }
-
-    rememberSlot(base, found);
+    if (isLoaded(handle, foundGame)) {
+        rememberSlot(base, found);
+        return foundGame;
+    }
+    rememberMenu(base, found, probe);
     return foundGame;
 }
 

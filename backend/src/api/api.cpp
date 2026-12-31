@@ -87,9 +87,9 @@ std::vector<Process> robloxProcesses() {
                 proc.arch = target.arch;
                 proc.image = target.base;
 
-                // FakeDataModel chain + loaded Workspace check; falls back
-                // to a .data slot scan when the voted slot is stale (the live
-                // slot for the loaded game changes with game state).
+                // FakeDataModel chain + loaded Workspace check (a DataModel
+                // with a place id wins over the Roblox app's menu DataModel);
+                // falls back to a .data slot scan when the voted slot is stale.
                 proc.ready = gov::game(target.handle, target.base) != 0;
                 memory::release(target);
             }

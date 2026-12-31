@@ -38,6 +38,13 @@ FIXED = {
     'Misc::StringFlag': ('0x0', 'Windows layout'),
     'Primitive::CFrame': ('0xb0', 'mapped: CFrame block = rotation (0xb0, 9 floats) + position (0xd4)'),
 }
+# Names whose value depends on the game state rather than on the Roblox
+# version. FakeDataModel::Pointer: the home-menu DataModel ("LuaApp") stays in
+# memory next to the loaded game, so dumps from the menu vote for the menu
+# slot; the newest dump (normally taken in a game) has the game slot.
+PREFER_NEWEST = {
+    'FakeDataModel::Pointer',
+}
 BT_RTTI = [
     ('Hammer', ['.?AVHammerTool@RBX@@', '.?AVHammerTool@@']),
     ('Grab', ['.?AVGrabTool@RBX@@', '.?AVGrabTool@@', '.?AVDragTool@RBX@@', '.?AVDragTool@@']),
@@ -183,16 +190,17 @@ def main():
         chosen = obs[0][1]
         note = ''
         if len(counts) > 1:
-            top = max(counts.values())
-            old = prev_header.get(k)
-            old_n = numeric(old)
-            if old_n in counts and counts[old_n] == top:
-                chosen = old  # ties keep the value the header already has
-            else:
-                for _, val in obs:
-                    if counts[numeric(val)] == top:
-                        chosen = val  # newest dump among the majority values
-                        break
+            if k not in PREFER_NEWEST:
+                top = max(counts.values())
+                old = prev_header.get(k)
+                old_n = numeric(old)
+                if old_n in counts and counts[old_n] == top:
+                    chosen = old  # ties keep the value the header already has
+                else:
+                    for _, val in obs:
+                        if counts[numeric(val)] == top:
+                            chosen = val  # newest dump among the majority values
+                            break
             votes = ', '.join('%s x%d' % (text[n], c) for n, c in sorted(counts.items()))
             note = 'dump votes: %s -> %s - verify' % (votes, chosen)
         if k not in sources[0][1]:
