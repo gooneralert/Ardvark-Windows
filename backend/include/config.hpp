@@ -51,11 +51,15 @@ public:
 
     // Goes up on every change, so hot loops can skip copying the whole config.
     uint64_t revision() const { return version.load(std::memory_order_relaxed); }
+    // Unique per State object, so a cache never matches a different instance.
+    uint64_t instanceId() const { return id; }
 
 private:
+    static std::atomic<uint64_t> nextId;
     mutable std::mutex lock;
     config::Data initial;
     config::Data values;
+    const uint64_t id;
     std::atomic<uint64_t> version{0};
 };
 

@@ -792,7 +792,10 @@ bool updateSettings(Data& data, const std::string& group, const std::string& jso
     return true;
 }
 
-State::State(const Data& defaults) : initial(defaults), values(defaults) {}
+std::atomic<uint64_t> State::nextId{0};
+
+State::State(const Data& defaults)
+    : initial(defaults), values(defaults), id(nextId.fetch_add(1, std::memory_order_relaxed) + 1) {}
 
 Data State::current() const {
     std::lock_guard hold(lock);

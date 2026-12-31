@@ -368,7 +368,8 @@ function App() {
       const next = await getPlace();
       if (!stopped && next !== null) setPlaceId(next);
       const version = await getRobloxVersion();
-      if (!stopped) {
+      // null = backend busy: keep the last answer, like getPlace does.
+      if (!stopped && version !== null) {
         setRobloxVersion((current) =>
           current?.state === version?.state && current?.expected === version?.expected && current?.actual === version?.actual && current?.pid === version?.pid
             ? current
@@ -385,22 +386,25 @@ function App() {
   }, []);
 
   // The offsets only fit the Roblox build they were dumped from.
-  const wrongExpected = robloxVersion?.state === "mismatch" ? robloxVersion.expected : null;
-  const wrongActual = robloxVersion?.state === "mismatch" ? robloxVersion.actual : null;
+  const versionProblem = robloxVersion?.state === "mismatch" || robloxVersion?.state === "unknown" ? robloxVersion : null;
+  const problemKey = versionProblem ? `${versionProblem.state}|${versionProblem.actual ?? ""}` : null;
   const warnedVersion = useRef(null);
   useEffect(() => {
-    if (!wrongActual) {
+    if (!problemKey || !versionProblem) {
       warnedVersion.current = null;
       return;
     }
-    if (warnedVersion.current === wrongActual) return;
-    warnedVersion.current = wrongActual;
+    if (warnedVersion.current === problemKey) return;
+    warnedVersion.current = problemKey;
     notify({
       title: "wrong roblox version",
-      message: `Ardvark is built for ${wrongExpected}, but your Roblox is ${wrongActual}. Features may not work until Ardvark is updated.`,
+      message:
+        versionProblem.state === "mismatch"
+          ? `Ardvark is built for ${versionProblem.expected}, but your Roblox is ${versionProblem.actual}. Features may not work until Ardvark is updated.`
+          : `Ardvark is built for ${versionProblem.expected}, but it could not read your Roblox version. Features may not work.`,
       duration: 8000,
     });
-  }, [wrongExpected, wrongActual]);
+  }, [problemKey, versionProblem]);
 
   useEffect(() => {
     const timers = new Set();
@@ -1033,14 +1037,16 @@ function App() {
 
   return (
     <main className="flex flex-col w-dvw h-dvh" onContextMenu={(event) => event.preventDefault()}>
-      {wrongActual && (
+      {versionProblem && (
         <div
           data-solid
           className="fixed left-1/2 top-3 z-40 w-[min(32rem,calc(100vw-2rem))] -translate-x-1/2 rounded-2xl border-2 border-stroke bg-toolbar px-3.5 py-2.5 text-xs text-text-white shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
         >
           <p className="text-sm font-medium leading-5">wrong roblox version</p>
           <p className="mt-0.5 leading-snug text-text-white/60">
-            Ardvark is built for {wrongExpected}. Your Roblox is {wrongActual}. Features may not work until Ardvark is updated.
+            {versionProblem.state === "mismatch"
+              ? `Ardvark is built for ${versionProblem.expected}. Your Roblox is ${versionProblem.actual}. Features may not work until Ardvark is updated.`
+              : `Ardvark is built for ${versionProblem.expected}, but it could not read your Roblox version. Features may not work.`}
           </p>
         </div>
       )}

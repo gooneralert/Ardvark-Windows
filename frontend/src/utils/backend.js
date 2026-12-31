@@ -131,7 +131,7 @@ export const getPlace = async () => {
 };
 
 // Roblox client version compared with the offsets this backend was built for.
-// Returns { expected, actual, ok, state: "match" | "mismatch" | "none" } or null.
+// Returns { expected, actual, ok, state: "match" | "mismatch" | "unknown" | "none" } or null.
 export const getRobloxVersion = async () => {
     if (port === null) return null;
     try {

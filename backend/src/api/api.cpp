@@ -135,53 +135,50 @@ static std::string versionFromImage(pid_t targetPid) {
     return out;
 }
 
-// Roblox version of the running client in this Windows session (newest first);
-// used while no client is attached yet.
-static std::string runningVersion() {
-    struct Candidate {
-        uint64_t sec = 0;
-        uint64_t usec = 0;
-        bool sameSession = false;
-        std::string version;
-    };
-
+// Roblox version of the running client in this Windows session (newest first)
+// and whether any RobloxPlayerBeta.exe is running at all.
+static std::pair<std::string, bool> runningVersion() {
     DWORD session = 0;
     const bool haveSession = ProcessIdToSessionId(GetCurrentProcessId(), &session) != 0;
-    std::vector<Candidate> found;
+
+    bool seen = false;
+    bool bestSameSession = false;
+    uint64_t bestSec = 0;
+    uint64_t bestUsec = 0;
+    std::string best;
 
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot != INVALID_HANDLE_VALUE) {
-        PROCESSENTRY32W entry{};
-        entry.dwSize = sizeof(entry);
-        if (Process32FirstW(snapshot, &entry)) {
-            do {
-                if (_wcsicmp(entry.szExeFile, L"RobloxPlayerBeta.exe") != 0)
-                    continue;
-                const pid_t pid = static_cast<pid_t>(entry.th32ProcessID);
-                std::string version = versionFromImage(pid);
-                if (version.empty())
-                    continue;
-                Candidate item;
-                item.version = std::move(version);
-                DWORD other = 0;
-                item.sameSession = haveSession && ProcessIdToSessionId(static_cast<DWORD>(pid), &other) && other == session;
-                creationTime(pid, item.sec, item.usec);
-                found.push_back(std::move(item));
-            } while (Process32NextW(snapshot, &entry));
-        }
-        CloseHandle(snapshot);
-    }
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return {best, seen};
 
-    if (found.empty())
-        return {};
-    std::sort(found.begin(), found.end(), [](const Candidate& left, const Candidate& right) {
-        if (left.sameSession != right.sameSession)
-            return left.sameSession;
-        if (left.sec != right.sec)
-            return left.sec > right.sec;
-        return left.usec > right.usec;
-    });
-    return found.front().version;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (_wcsicmp(entry.szExeFile, L"RobloxPlayerBeta.exe") != 0)
+                continue;
+            seen = true;
+            const pid_t pid = static_cast<pid_t>(entry.th32ProcessID);
+            std::string version = versionFromImage(pid);
+            if (version.empty())
+                continue;
+            DWORD other = 0;
+            const bool sameSession = haveSession && ProcessIdToSessionId(static_cast<DWORD>(pid), &other) && other == session;
+            uint64_t sec = 0;
+            uint64_t usec = 0;
+            creationTime(pid, sec, usec);
+            const bool better = best.empty() ||
+                (sameSession != bestSameSession ? sameSession : (sec != bestSec ? sec > bestSec : usec > bestUsec));
+            if (better) {
+                bestSameSession = sameSession;
+                bestSec = sec;
+                bestUsec = usec;
+                best = std::move(version);
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return {best, seen};
 }
 
 std::pair<int, std::string> robloxVersionRequest(const std::string& method, pid_t pid) {
@@ -190,16 +187,22 @@ std::pair<int, std::string> robloxVersionRequest(const std::string& method, pid_
 
     const std::string expected = Offsets::ClientVersion;
     std::string actual = pid > 0 ? versionFromImage(pid) : std::string{};
-    if (actual.empty())
-        actual = runningVersion();
+    bool running = !actual.empty();
+    if (actual.empty()) {
+        auto found = runningVersion();
+        actual = std::move(found.first);
+        running = found.second;
+    }
 
-    const bool running = !actual.empty();
-    const bool ok = !running || _stricmp(actual.c_str(), expected.c_str()) == 0;
+    // none: no Roblox process; unknown: Roblox runs but its version folder could
+    // not be read; match / mismatch: compared with the offsets.
+    const char* state = !running ? "none" : actual.empty() ? "unknown" : (_stricmp(actual.c_str(), expected.c_str()) == 0 ? "match" : "mismatch");
+    const bool ok = !strcmp(state, "match") || !strcmp(state, "none");
 
     std::string body = "{\"expected\":\"" + expected + "\",\"actual\":";
-    body += running ? "\"" + actual + "\"" : "null";
+    body += actual.empty() ? "null" : "\"" + actual + "\"";
     body += std::string(",\"ok\":") + (ok ? "true" : "false");
-    body += std::string(",\"state\":\"") + (!running ? "none" : ok ? "match" : "mismatch") + "\"";
+    body += std::string(",\"state\":\"") + state + "\"";
     body += ",\"pid\":" + std::to_string(pid) + "}";
     return {200, body};
 }
@@ -264,7 +267,12 @@ Client::Client(const config::Data& defaults) : settings(std::make_shared<config:
         if (path == "robloxversion") {
             // Answers without an attached game; compares the Roblox client
             // version with the offsets this build was made for.
-            return robloxVersionRequest(method, proc.pid);
+            pid_t pid = 0;
+            {
+                std::lock_guard hold(lock);
+                pid = proc.pid;
+            }
+            return robloxVersionRequest(method, pid);
         }
 
         if (path == "remote") {
@@ -370,13 +378,14 @@ bool refresh() {
 
     // refresh() runs in every hot loop (5 ms main loop, 16 ms feature thread,
     // overlay), so copy the config only when it changed.
-    thread_local const config::State* optionsSource = nullptr;
+    thread_local uint64_t optionsOwner = 0;
     thread_local uint64_t optionsRevision = 0;
     const config::State* source = bound->settings.get();
+    const uint64_t owner = source->instanceId();
     const uint64_t revision = source->revision();
-    if (optionsSource != source || optionsRevision != revision) {
+    if (optionsOwner != owner || optionsRevision != revision) {
         options = source->current();
-        optionsSource = source;
+        optionsOwner = owner;
         optionsRevision = revision;
     }
 
