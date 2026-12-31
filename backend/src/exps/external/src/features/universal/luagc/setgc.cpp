@@ -547,6 +547,8 @@ struct Entry {
     double num = 0;
     bool flag = false;
     bool deep = false;
+    bool bucket = false;
+    std::string sub;
     std::vector<Hit> hits;
 };
 
@@ -606,7 +608,8 @@ bool sameItems(const std::vector<Entry>& entries, const std::vector<Item>& items
     for (size_t i = 0; i < items.size(); ++i) {
         const Entry& e = entries[i];
         const Item& it = items[i];
-        if (e.key != it.key || e.isBool != it.isBool || e.flag != it.flag || e.deep != it.deep)
+        if (e.key != it.key || e.isBool != it.isBool || e.flag != it.flag || e.deep != it.deep ||
+            e.bucket != it.bucket || e.sub != it.sub)
             return false;
         if (!it.isBool && e.num != it.num)
             return false;
@@ -828,6 +831,81 @@ void zeroRecoil(uptr root) {
     }
 }
 
+// Find a hash key in a parsed table whose value is a table. Returns false
+// when the key is missing or does not hold a table.
+bool childTable(const Table& t, const std::string& name, uptr& out) {
+    if (inModule(t.node))
+        return false;
+    std::vector<uint8_t> nodes;
+    if (!readNodes(t, nodes))
+        return false;
+    for (size_t o = 0; o + Offsets::LuauObject::node_size <= nodes.size(); o += Offsets::LuauObject::node_size) {
+        if ((nodes[o + Offsets::LuauObject::node_keytt] & 0xF) != tvString)
+            continue;
+        const uptr ks = u64(&nodes[o + Offsets::LuauObject::node_key]);
+        std::string key;
+        if (!readTstring(ks, key) || key != name)
+            continue;
+        int32_t vtt = 0;
+        std::memcpy(&vtt, &nodes[o + Offsets::LuauObject::tv_tt], 4);
+        if ((vtt & 0xF) != ttTable)
+            return false;
+        out = u64(&nodes[o]);
+        return out != 0;
+    }
+    return false;
+}
+
+// Fisch reel modifiers: ReelController:Update recomputes barSize (and the
+// other reel fields) every frame from _active_modifiers[name] buckets, so the
+// stored bucket number is what has to change; the scalar reel field is
+// overwritten before the UI reads it. This writes target into the first
+// number of _active_modifiers[name].add (Lua index 1). Returns true when that
+// slot holds target after the call.
+bool applyBucket(uptr modifiers, const std::string& name, double target) {
+    uint8_t b[0x30];
+    Table am{};
+    if (!plausible(modifiers) || !readBytes(modifiers, b, sizeof(b)) || !parseTable(b, am, false))
+        return false;
+    uptr modTable = 0;
+    if (!childTable(am, name, modTable))
+        return false;
+    Table mt{};
+    if (!readBytes(modTable, b, sizeof(b)) || !parseTable(b, mt, false))
+        return false;
+    uptr addTable = 0;
+    if (!childTable(mt, "add", addTable))
+        return false;
+    Table at{};
+    if (!readBytes(addTable, b, sizeof(b)) || !parseTable(b, at, true))
+        return false;
+    if (at.sizearray < 1 || !plausible(at.array))
+        return false;
+    uint8_t slot[16];
+    if (!readBytes(at.array, slot, sizeof(slot)))
+        return false;
+    int32_t vtt = 0;
+    std::memcpy(&vtt, slot + 12, 4);
+    if ((vtt & 0xF) != tvNumber)
+        return false;
+    double cur = 0;
+    std::memcpy(&cur, slot, 8);
+    if (std::memcmp(&cur, &target, 8) == 0)
+        return true;
+    // Recheck the referenced table and slot right before writing so a freed
+    // or reused block is skipped.
+    uint8_t b2[0x30];
+    Table at2{};
+    uint8_t slot2[16];
+    if (!readBytes(addTable, b2, sizeof(b2)) || !parseTable(b2, at2, true) ||
+        at2.array != at.array || at2.sizearray != at.sizearray ||
+        !readBytes(at.array, slot2, sizeof(slot2)) || std::memcmp(slot2, slot, sizeof(slot)) != 0)
+        return false;
+    if (!writeBytes(at.array, &target, sizeof(target)))
+        return false;
+    return true;
+}
+
 int scanTable(SetCache& c, const std::vector<Item>& items, uptr tableAddr, uptr pageAddr, const uint8_t* block,
     bool allowText, std::unordered_map<uptr, std::string>* textCache, bool verifyBlock) {
     Table t{};
@@ -891,6 +969,25 @@ int scanTable(SetCache& c, const std::vector<Item>& items, uptr tableAddr, uptr 
                 zeroRecoil(u64(&nodes[o]));
             continue;
         }
+        if (it.bucket) {
+            // Any table value under the key is kept as a hit: the bucket list
+            // may not be filled yet (the game builds it right after creating
+            // the table) and validateAndWrite retries the bucket write every
+            // call.
+            if (kind == ttTable) {
+                applyBucket(u64(&nodes[o]), it.sub, it.num);
+                Hit h;
+                h.table = tableAddr;
+                h.node = t.node;
+                h.slot = t.node + o;
+                h.keyStr = ks;
+                h.page = pageAddr;
+                h.lsz = t.lsz;
+                c.entries[(size_t)ki].hits.push_back(h);
+                ++found;
+            }
+            continue;
+        }
         if ((it.isBool && kind == tvBool) || (!it.isBool && kind == tvNumber)) {
             Hit h;
             h.table = tableAddr;
@@ -918,6 +1015,8 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
         e.num = item.num;
         e.flag = item.flag;
         e.deep = item.deep;
+        e.bucket = item.bucket;
+        e.sub = item.sub;
         c.entries.push_back(std::move(e));
     }
     c.globals = globals();
@@ -1002,7 +1101,7 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs)
                 int32_t vtt = 0;
                 std::memcpy(&vtt, &node[Offsets::LuauObject::tv_tt], 4);
                 const int kind = vtt & 0xF;
-                if (it.isBool ? kind != tvBool : kind != tvNumber)
+                if (it.bucket ? kind != ttTable : (it.isBool ? kind != tvBool : kind != tvNumber))
                     ok = false;
                 if (ok) {
                     std::string text;
@@ -1019,17 +1118,25 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs)
                     deadTables.push_back(h.table);
                 continue;
             }
-            if (it.isBool) {
-                uint32_t cur = 0;
-                std::memcpy(&cur, node, 4);
-                const uint32_t want = it.flag ? 1u : 0u;
-                if ((cur != 0) != (want != 0))
-                    writeBytes(h.slot, &want, sizeof(want));
-            } else {
-                double cur = 0;
-                std::memcpy(&cur, node, 8);
-                if (std::memcmp(&cur, &it.num, 8) != 0)
-                    writeBytes(h.slot, &it.num, sizeof(it.num));
+            if (it.bucket && !applyBucket(u64(node), it.sub, it.num)) {
+                // The reel table is alive but its modifier list is not readable
+                // yet (or was rebuilt); keep the hit and retry on the next call.
+                hits[keep++] = h;
+                continue;
+            }
+            if (!it.bucket) {
+                if (it.isBool) {
+                    uint32_t cur = 0;
+                    std::memcpy(&cur, node, 4);
+                    const uint32_t want = it.flag ? 1u : 0u;
+                    if ((cur != 0) != (want != 0))
+                        writeBytes(h.slot, &want, sizeof(want));
+                } else {
+                    double cur = 0;
+                    std::memcpy(&cur, node, 8);
+                    if (std::memcmp(&cur, &it.num, 8) != 0)
+                        writeBytes(h.slot, &it.num, sizeof(it.num));
+                }
             }
             hits[keep++] = h;
             ++valid;

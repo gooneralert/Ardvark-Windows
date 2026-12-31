@@ -13,12 +13,13 @@
 #include <vector>
 
 // Fisch extras ported from FischMego.luau (stats.buildExtras):
-// - Big fishbar: write the reel table's scalar fields (barSize, barPosition)
-//   through luagc::setgc. The Lua script also fills the _active_modifiers
-//   bucket arrays; setgc only writes scalar keys, so those bucket lists are
-//   not written here. (Instant reel is covered by the instant catch feature.)
-//   During a forced normal catch the reel loop asks for a smaller bar parked
-//   away from the fish instead (reel::slipBarSize / slipBarPos).
+// - Big fishbar: the reel recomputes barSize every frame from its
+//   _active_modifiers.barSize.add list (ReelController:Update), so that bucket
+//   list value is written through luagc setgc bucket mode. barPosition is not
+//   a modifier, so it is written as the scalar reel field. (Instant reel is
+//   covered by the instant catch feature.) During a forced normal catch the
+//   reel loop asks for a smaller bar parked away from the fish instead
+//   (reel::slipBarSize / slipBarPos).
 // - Spear / stab helper and harpoon helper (click the minigame GUIs).
 // - Glowworm farm in the Lost Jungle (fly to bugs, hold E, F8 pause, F9 stop).
 // - Isonade / Megalodon ESP frames, drawn by the overlay.
@@ -183,20 +184,32 @@ void applyReel(const config::Data& data) {
     if (!cfg.bigBar && slipSize <= 0.0)
         return;
 
-    std::vector<luagc::Item> items;
+    double size = 0.0;
+    double pos = 0.0;
+    bool setPos = false;
     if (slipSize > 0.0) {
         // Forced normal catch: shrink and park the bar off the fish.
-        items.push_back({"barSize", false, slipSize, false, false});
-        items.push_back({"barPosition", false, reel::slipBarPos(), false, false});
+        size = slipSize;
+        pos = reel::slipBarPos();
+        setPos = true;
     } else {
         double pct = std::clamp(cfg.bigBarPct, 0, 100);
-        double size = pct / 100.0;
-        items.push_back({"barSize", false, size, false, false});
-        if (size >= 1.0)
-            items.push_back({"barPosition", false, 0.5, false, false});
+        size = pct / 100.0;
+        if (size >= 1.0) {
+            pos = 0.5;
+            setPos = true;
+        }
     }
-    if (!items.empty())
-        luagc::setgc(items);
+
+    // Writing the scalar barSize field does nothing: ReelController:Update
+    // rebuilds it from _active_modifiers.barSize.add every frame before the UI
+    // reads it. The bucket list value is the one that sticks. barPosition has
+    // no modifier entry, so the scalar field is kept.
+    std::vector<luagc::Item> items;
+    items.push_back({"_active_modifiers", false, size, false, false, true, "barSize"});
+    if (setPos)
+        items.push_back({"barPosition", false, pos, false, false});
+    luagc::setgc(items);
 }
 
 // ---------------------------------------------------------------------------

@@ -240,7 +240,7 @@ struct Values {
     } btools;
 
     struct {
-        bool enabled = true;
+        bool enabled = false;
         std::vector<int> toggleKey;
         bool autoEquip = true;
         bool autoCast = true;

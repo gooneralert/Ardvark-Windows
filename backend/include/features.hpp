@@ -499,6 +499,11 @@ struct Item {
     // For table values stored under key: zero the recoil impulse inside them
     // instead of writing a value to the key.
     bool deep = false;
+    // For a table value under key that holds modifier buckets: write num into
+    // the numeric array slot of bucket "add" under sub (for example
+    // _active_modifiers.barSize.add[1]).
+    bool bucket = false;
+    std::string sub;
 };
 
 struct Constant {

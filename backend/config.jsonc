@@ -254,7 +254,7 @@
     },
 
     "fischinstantcatch": {
-        "enabled": false,
+        "enabled": true,
         "toggle": ""
     },
 
@@ -281,7 +281,7 @@
 
     // Fisch macro (only active in place 16732694052)
     "fisch": {
-        "enabled": true,
+        "enabled": false,
         "toggle_key": "F",
         "auto_equip": true,
         "auto_cast": true,
