@@ -176,10 +176,22 @@ uptr cachedSlot(uptr base) {
     return found == slotCache.end() ? 0 : found->second;
 }
 
-bool recentlyMissed(uptr base) {
+bool missedFor(uptr base, std::chrono::seconds window) {
     std::lock_guard hold(slotLock);
     const auto found = slotMiss.find(base);
-    return found != slotMiss.end() && std::chrono::steady_clock::now() - found->second < std::chrono::seconds(2);
+    return found != slotMiss.end() && std::chrono::steady_clock::now() - found->second < window;
+}
+
+bool recentlyMissed(uptr base) {
+    return missedFor(base, std::chrono::seconds(2));
+}
+
+// True while the last scan found only the home-menu DataModel and is recent.
+// After the window the scan runs again, so a game that starts in a slot other
+// than the voted one is still found (a stale offsets vote must not freeze on
+// the menu DataModel).
+bool menuRecent(uptr base) {
+    return missedFor(base, std::chrono::seconds(10));
 }
 
 void rememberMiss(uptr base) {
@@ -197,7 +209,8 @@ void rememberSlot(uptr base, uptr slot) {
 }
 
 // The home-menu DataModel is not a game. Keep it as the attachment target and
-// remember the voted slot value, so calls skip rescans until Roblox changes it.
+// remember the voted slot value, so calls skip rescans until Roblox changes
+// it or the menu state gets old.
 void rememberMenu(uptr base, uptr slot, uptr probe) {
     std::lock_guard hold(slotLock);
     slotCache[base] = slot;
@@ -245,10 +258,11 @@ uptr game(HANDLE handle, uptr base) {
             fallback = found;
     }
 
-    // Only the menu is up: the voted slot (the game slot) holds the same value
-    // as at the last scan, so do not scan .data again until Roblox fills it.
+    // Only the menu is up: skip the .data scan while the voted slot (the game
+    // slot) is unchanged and the last scan is recent. When the voted slot
+    // changes, or the menu state gets old, the scan runs again.
     const uptr probe = voted ? readQword(handle, base + voted) : 0;
-    if (recentlyMissed(base) || (fallback && sameMenuProbe(base, probe)))
+    if (recentlyMissed(base) || (fallback && sameMenuProbe(base, probe) && menuRecent(base)))
         return fallback;
 
     // Single flight: concurrent callers wait for one scan and then reuse it.
