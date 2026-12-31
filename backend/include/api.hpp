@@ -198,6 +198,7 @@ std::pair<int, std::string> playerRequest(const std::string& method, const std::
 std::pair<int, std::string> instanceRequest(const std::string& method, const std::string& path);
 std::pair<int, std::string> gameRequest(const std::string& method, const std::string& path);
 std::pair<int, std::string> placeRequest(const std::string& method, const std::string& path);
+std::pair<int, std::string> robloxVersionRequest(const std::string& method, pid_t pid);
 std::pair<int, std::string> remoteRequest(const std::string& method, const std::string& path);
 Store& store();
 

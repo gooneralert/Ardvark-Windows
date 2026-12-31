@@ -130,6 +130,17 @@ export const getPlace = async () => {
     }
 };
 
+// Roblox client version compared with the offsets this backend was built for.
+// Returns { expected, actual, ok, state: "match" | "mismatch" | "none" } or null.
+export const getRobloxVersion = async () => {
+    if (port === null) return null;
+    try {
+        return await request("GET", "robloxversion");
+    } catch {
+        return null;
+    }
+};
+
 const fischBindFields = ["toggle_key", "tranq_lane1", "tranq_lane2", "tranq_lane3", "tranq_lane4", "farm_pause_key", "farm_stop_key"];
 
 const bindingFields = new Set(["toggle", "trigger", "forward", "back", "left", "right", "up", "down", ...fischBindFields]);

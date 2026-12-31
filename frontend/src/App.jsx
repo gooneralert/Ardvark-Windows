@@ -10,7 +10,7 @@ import { Sidebar, Tab, Search, Explorer, Notifications, Modal, ManagerWindow } f
 import { externalTabs, tabAvailable } from "./utils/tabs";
 import { allTabs, initialTabState, isOpenInGroup, tabReducer, visibleOpenIds } from "./utils/tabState";
 import { searchIndex } from "./utils/searchIndex";
-import { bindings, fischCustomDelete, fischCustomSave, fischTeleport, getPlace, importConfig, readAll, resetAll, resetFeatureDefaults, savePosition, send, subscribe, teleportToSavedPosition } from "./utils/backend";
+import { bindings, fischCustomDelete, fischCustomSave, fischTeleport, getPlace, getRobloxVersion, importConfig, readAll, resetAll, resetFeatureDefaults, savePosition, send, subscribe, teleportToSavedPosition } from "./utils/backend";
 import { getSetting, loadLayout, setPanelState, setSetting, useSetting } from "./utils/layoutStore";
 import { applyActiveTheme, resolveToken, isTokenGradient, isGradient } from "./utils/themeTokens";
 import { loadComponentStyles } from "./utils/componentStyles";
@@ -158,6 +158,7 @@ function App() {
   const sidebarHidden = useSetting("sidebarHidden", false);
   const [sidebarReady, setSidebarReady] = useState(false);
   const [placeId, setPlaceId] = useState(0);
+  const [robloxVersion, setRobloxVersion] = useState(null);
 
   const loadTheme = useCallback((identifier) => {
     invoke("load_theme", { identifier })
@@ -366,6 +367,14 @@ function App() {
     const check = async () => {
       const next = await getPlace();
       if (!stopped && next !== null) setPlaceId(next);
+      const version = await getRobloxVersion();
+      if (!stopped) {
+        setRobloxVersion((current) =>
+          current?.state === version?.state && current?.expected === version?.expected && current?.actual === version?.actual && current?.pid === version?.pid
+            ? current
+            : version,
+        );
+      }
     };
     check();
     const timer = setInterval(check, 1500);
@@ -374,6 +383,24 @@ function App() {
       clearInterval(timer);
     };
   }, []);
+
+  // The offsets only fit the Roblox build they were dumped from.
+  const wrongExpected = robloxVersion?.state === "mismatch" ? robloxVersion.expected : null;
+  const wrongActual = robloxVersion?.state === "mismatch" ? robloxVersion.actual : null;
+  const warnedVersion = useRef(null);
+  useEffect(() => {
+    if (!wrongActual) {
+      warnedVersion.current = null;
+      return;
+    }
+    if (warnedVersion.current === wrongActual) return;
+    warnedVersion.current = wrongActual;
+    notify({
+      title: "wrong roblox version",
+      message: `Ardvark is built for ${wrongExpected}, but your Roblox is ${wrongActual}. Features may not work until Ardvark is updated.`,
+      duration: 8000,
+    });
+  }, [wrongExpected, wrongActual]);
 
   useEffect(() => {
     const timers = new Set();
@@ -1006,6 +1033,17 @@ function App() {
 
   return (
     <main className="flex flex-col w-dvw h-dvh" onContextMenu={(event) => event.preventDefault()}>
+      {wrongActual && (
+        <div
+          data-solid
+          className="fixed left-1/2 top-3 z-40 w-[min(32rem,calc(100vw-2rem))] -translate-x-1/2 rounded-2xl border-2 border-stroke bg-toolbar px-3.5 py-2.5 text-xs text-text-white shadow-[0_8px_24px_rgba(0,0,0,0.45)]"
+        >
+          <p className="text-sm font-medium leading-5">wrong roblox version</p>
+          <p className="mt-0.5 leading-snug text-text-white/60">
+            Ardvark is built for {wrongExpected}. Your Roblox is {wrongActual}. Features may not work until Ardvark is updated.
+          </p>
+        </div>
+      )}
       <div
         className="manager-hide flex flex-1 min-h-0 items-center"
         data-hidden={managerOpen}

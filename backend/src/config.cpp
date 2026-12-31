@@ -807,6 +807,7 @@ bool State::update(const std::string& group, const std::string& json) {
     std::lock_guard hold(lock);
     if (!updateSettings(values, group, json))
         return false;
+    version.fetch_add(1, std::memory_order_relaxed);
     if (group != "whitelist")
         return true;
 
@@ -821,7 +822,10 @@ bool State::update(const std::string& group, const std::string& json) {
             shared[name] = patch.at(name);
     }
     if (shared.size()) {
-        return updateSettings(values, group, shared.dump());
+        const bool ok = updateSettings(values, group, shared.dump());
+        if (ok)
+            version.fetch_add(1, std::memory_order_relaxed);
+        return ok;
     }
     return true;
 }
@@ -890,6 +894,7 @@ bool State::load(const std::string& json) {
     }
 
     values = std::move(next);
+    version.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -898,7 +903,10 @@ bool State::toggle(const std::string& group) {
     bool enabled = values.boolean(group.c_str(), "enabled");
     auto json = enabled ? R"({"enabled":false})" : R"({"enabled":true})";
 
-    return updateSettings(values, group, json);
+    const bool ok = updateSettings(values, group, json);
+    if (ok)
+        version.fetch_add(1, std::memory_order_relaxed);
+    return ok;
 }
 
 }

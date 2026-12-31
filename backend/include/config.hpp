@@ -1,6 +1,8 @@
 #pragma once
 
 #include "settings.hpp"
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <mutex>
@@ -47,10 +49,14 @@ public:
     bool load(const std::string& json);
     bool toggle(const std::string& feature);
 
+    // Goes up on every change, so hot loops can skip copying the whole config.
+    uint64_t revision() const { return version.load(std::memory_order_relaxed); }
+
 private:
     mutable std::mutex lock;
     config::Data initial;
     config::Data values;
+    std::atomic<uint64_t> version{0};
 };
 
 }

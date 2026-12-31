@@ -68,12 +68,44 @@ LRESULT CALLBACK overlayProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
-LRESULT CALLBACK mouseHook(int code, WPARAM wparam, LPARAM lparam) {
-    if (code == HC_ACTION && wparam == WM_MOUSEWHEEL) {
-        const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
-        g_wheelDelta.fetch_add(GET_WHEEL_DELTA_WPARAM(info->mouseData), std::memory_order_relaxed);
+// Mouse wheel for radar zoom, read through raw input on a message-only
+// window. A low-level mouse hook (WH_MOUSE_LL) would send every mouse move in
+// the system through this process and add input delay.
+LRESULT CALLBACK rawInputProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INPUT) {
+        RAWINPUT input{};
+        UINT size = sizeof(input);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1) &&
+            input.header.dwType == RIM_TYPEMOUSE && (input.data.mouse.usButtonFlags & RI_MOUSE_WHEEL))
+            g_wheelDelta.fetch_add(static_cast<short>(input.data.mouse.usButtonData), std::memory_order_relaxed);
     }
-    return CallNextHookEx(nullptr, code, wparam, lparam);
+    return DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+void rawInputThread() {
+    static const wchar_t className[] = L"ArdvarkRawInput";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = rawInputProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = className;
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(0, className, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    if (hwnd) {
+        RAWINPUTDEVICE device{};
+        device.usUsagePage = 0x01; // generic desktop controls
+        device.usUsage = 0x02;     // mouse
+        device.dwFlags = RIDEV_INPUTSINK; // also while Roblox has focus
+        device.hwndTarget = hwnd;
+        RegisterRawInputDevices(&device, 1, sizeof(device));
+    }
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
 }
 
 bool registerClass(HINSTANCE instance) {
@@ -248,11 +280,9 @@ void overlayThread(void* rbx, int index) {
         return;
     }
 
-    // Low-level hook only observes the wheel for radar zoom; every event is
-    // passed through unchanged.
-    static std::once_flag hookOnce;
-    std::call_once(hookOnce, [] {
-        SetWindowsHookExW(WH_MOUSE_LL, mouseHook, GetModuleHandleW(nullptr), 0);
+    static std::once_flag rawOnce;
+    std::call_once(rawOnce, [] {
+        std::thread(rawInputThread).detach();
     });
 
     HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
@@ -312,7 +342,7 @@ void overlayThread(void* rbx, int index) {
     ImGui_ImplDX11_Init(state.device, state.context);
 
     using Clock = std::chrono::steady_clock;
-    const auto frameTime = std::chrono::microseconds(4000); // up to 250 Hz
+    const auto frameTime = std::chrono::microseconds(16667); // 60 Hz
     auto next = Clock::now();
 
     bool visible = false;
@@ -418,19 +448,10 @@ void overlayThread(void* rbx, int index) {
         state.swap->Present(0, 0);
 
         next += frameTime;
-        auto now = Clock::now();
-        if (next < now)
-            next = now;
-        for (;;) {
-            now = Clock::now();
-            auto left = std::chrono::duration_cast<std::chrono::microseconds>(next - now).count();
-            if (left <= 0)
-                break;
-            if (left > 2500)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            else
-                YieldProcessor();
-        }
+        if (next < Clock::now())
+            next = Clock::now();
+        else
+            std::this_thread::sleep_until(next);
     }
 
     ImGui_ImplDX11_Shutdown();

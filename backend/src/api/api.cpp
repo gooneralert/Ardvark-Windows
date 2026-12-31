@@ -102,6 +102,108 @@ std::vector<Process> robloxProcesses() {
     return out;
 }
 
+// "version-<hash>" folder name of a Roblox client executable, for example
+// C:\Users\x\AppData\Local\Roblox\Versions\version-dad5a61e875c45b3\RobloxPlayerBeta.exe
+static std::string versionFromImage(pid_t targetPid) {
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(targetPid));
+    if (!handle)
+        return {};
+
+    wchar_t path[1024]{};
+    DWORD size = static_cast<DWORD>(std::size(path));
+    const bool ok = QueryFullProcessImageNameW(handle, 0, path, &size) != 0;
+    CloseHandle(handle);
+    if (!ok)
+        return {};
+
+    const std::wstring full(path, size);
+    std::wstring name;
+    for (size_t at = full.find(L"\\Versions\\"); at != std::wstring::npos; at = full.find(L"\\Versions\\", at + 1)) {
+        const size_t start = at + 10;
+        const size_t end = full.find(L'\\', start);
+        if (end != std::wstring::npos) {
+            name = full.substr(start, end - start);
+            break;
+        }
+    }
+
+    std::string out;
+    for (wchar_t ch : name) {
+        if ((ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || ch == L'-' || ch == L'_' || ch == L'.')
+            out.push_back(static_cast<char>(ch));
+    }
+    return out;
+}
+
+// Roblox version of the running client in this Windows session (newest first);
+// used while no client is attached yet.
+static std::string runningVersion() {
+    struct Candidate {
+        uint64_t sec = 0;
+        uint64_t usec = 0;
+        bool sameSession = false;
+        std::string version;
+    };
+
+    DWORD session = 0;
+    const bool haveSession = ProcessIdToSessionId(GetCurrentProcessId(), &session) != 0;
+    std::vector<Candidate> found;
+
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        if (Process32FirstW(snapshot, &entry)) {
+            do {
+                if (_wcsicmp(entry.szExeFile, L"RobloxPlayerBeta.exe") != 0)
+                    continue;
+                const pid_t pid = static_cast<pid_t>(entry.th32ProcessID);
+                std::string version = versionFromImage(pid);
+                if (version.empty())
+                    continue;
+                Candidate item;
+                item.version = std::move(version);
+                DWORD other = 0;
+                item.sameSession = haveSession && ProcessIdToSessionId(static_cast<DWORD>(pid), &other) && other == session;
+                creationTime(pid, item.sec, item.usec);
+                found.push_back(std::move(item));
+            } while (Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+    }
+
+    if (found.empty())
+        return {};
+    std::sort(found.begin(), found.end(), [](const Candidate& left, const Candidate& right) {
+        if (left.sameSession != right.sameSession)
+            return left.sameSession;
+        if (left.sec != right.sec)
+            return left.sec > right.sec;
+        return left.usec > right.usec;
+    });
+    return found.front().version;
+}
+
+std::pair<int, std::string> robloxVersionRequest(const std::string& method, pid_t pid) {
+    if (method != "GET")
+        return {405, {}};
+
+    const std::string expected = Offsets::ClientVersion;
+    std::string actual = pid > 0 ? versionFromImage(pid) : std::string{};
+    if (actual.empty())
+        actual = runningVersion();
+
+    const bool running = !actual.empty();
+    const bool ok = !running || _stricmp(actual.c_str(), expected.c_str()) == 0;
+
+    std::string body = "{\"expected\":\"" + expected + "\",\"actual\":";
+    body += running ? "\"" + actual + "\"" : "null";
+    body += std::string(",\"ok\":") + (ok ? "true" : "false");
+    body += std::string(",\"state\":\"") + (!running ? "none" : ok ? "match" : "mismatch") + "\"";
+    body += ",\"pid\":" + std::to_string(pid) + "}";
+    return {200, body};
+}
+
 Attachment::~Attachment() {
     memory::release(target);
 }
@@ -157,6 +259,12 @@ Client::Client(const config::Data& defaults) : settings(std::make_shared<config:
             // Answers even without a Roblox process, with placeId 0.
             bind(this);
             return placeRequest(method, path);
+        }
+
+        if (path == "robloxversion") {
+            // Answers without an attached game; compares the Roblox client
+            // version with the offsets this build was made for.
+            return robloxVersionRequest(method, proc.pid);
         }
 
         if (path == "remote") {
@@ -260,7 +368,17 @@ bool refresh() {
         return false;
     }
 
-    options = bound->settings->current();
+    // refresh() runs in every hot loop (5 ms main loop, 16 ms feature thread,
+    // overlay), so copy the config only when it changed.
+    thread_local const config::State* optionsSource = nullptr;
+    thread_local uint64_t optionsRevision = 0;
+    const config::State* source = bound->settings.get();
+    const uint64_t revision = source->revision();
+    if (optionsSource != source || optionsRevision != revision) {
+        options = source->current();
+        optionsSource = source;
+        optionsRevision = revision;
+    }
 
     auto target = std::atomic_load(&bound->handle);
     memory::use(target ? &target->target : &empty);
@@ -407,7 +525,6 @@ int Core::run() {
 
             std::thread([client] {
                 bind(client);
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                 uint64_t epoch = 0;
 
                 while (true) {
@@ -491,7 +608,8 @@ int Core::run() {
             }
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        // 10 ms keeps key toggles instant and halves the idle main-loop load.
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
 

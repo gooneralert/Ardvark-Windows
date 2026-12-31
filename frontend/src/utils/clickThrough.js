@@ -12,14 +12,16 @@ export function enableClickThrough(selector = "[data-solid]") {
         return [left, top, width, height];
       });
 
+  // Runs after a layout event (or the 1 s fallback), not every frame: an
+  // endless animation-frame loop kept the WebView busy the whole time.
   const tick = () => {
+    frame = 0;
     const rects = collectRects();
     const key = JSON.stringify(rects);
     if (key !== lastKey) {
       lastKey = key;
       invoke("set_hit_rects", { rects });
     }
-    frame = requestAnimationFrame(tick);
   };
 
   const wake = () => {
