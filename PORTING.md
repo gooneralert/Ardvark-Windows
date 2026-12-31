@@ -26,6 +26,20 @@ backend\build.bat        # configures + builds backend\build\bin\ardvark-backend
 frontend: npm install && npm run tauri build   (or `npm run dev` + cargo run)
 ```
 
+## Release build (one file)
+
+`npm run tauri build` produces `frontend/src-tauri/target/release/ardvark.exe`
+with the backend (`backend/build/bin/ardvark-backend.exe`), the two Cera Pro
+overlay fonts and the default config embedded. On start the app unpacks them
+to `%LOCALAPPDATA%\Ardvark\backend` (the backend file is named after a hash of
+its bytes) and runs the backend from there. A copied `ardvark.exe` runs alone;
+the MSI and NSIS installers contain only `ardvark.exe`.
+
+Run `backend\build.bat` once before `npm run tauri build` (or any release
+`cargo` command) on a fresh clone, because the release build embeds that file.
+Debug builds (`cargo check`, `cargo test`, `cargo run`) do not need it: they
+run `backend/build/bin/ardvark-backend.exe` from the source tree.
+
 ## Platform layer (Windows)
 
 | mac | Windows |

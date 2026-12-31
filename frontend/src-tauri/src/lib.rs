@@ -35,15 +35,17 @@ unsafe extern "C" {
 
 // Release builds on Windows carry the backend, its overlay fonts and the
 // default config inside the app executable, so ardvark.exe runs on its own.
-#[cfg(target_os = "windows")]
+// Debug builds skip this and run the CMake output (see backend_path), so
+// `cargo check` / `cargo test` work before the backend is built.
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
 static EMBEDDED_BACKEND: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../backend/build/bin/ardvark-backend.exe"
 ));
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
 static EMBEDDED_DEFAULT_CONFIG: &[u8] =
     include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../backend/config.jsonc"));
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
 static EMBEDDED_OVERLAY_FONTS: [(&str, &[u8]); 2] = [
     (
         "Cera Pro Regular.otf",
@@ -63,7 +65,7 @@ static EMBEDDED_OVERLAY_FONTS: [(&str, &[u8]); 2] = [
 
 // FNV-1a of the embedded backend. It names the unpacked copy, so a new build
 // never overwrites a backend that a running instance still uses.
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
 fn embedded_backend_tag() -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in EMBEDDED_BACKEND {
@@ -73,34 +75,27 @@ fn embedded_backend_tag() -> String {
     format!("{hash:016x}")
 }
 
-#[cfg(target_os = "windows")]
-fn write_if_changed(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let current = fs::metadata(path)
-        .map(|meta| meta.len() == bytes.len() as u64)
-        .unwrap_or(false);
-    if current {
+// Writes `bytes` to `path` unless the file already holds them. Each process
+// uses its own temp name, so two instances starting together cannot corrupt
+// each other's file; the last check lets the loser of that race pass.
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+fn ensure_unpacked(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if fs::read(path).map(|data| data == bytes).unwrap_or(false) {
         return Ok(());
     }
-    let temp = path.with_extension("tmp");
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     fs::write(&temp, bytes).map_err(|error| error.to_string())?;
     if fs::rename(&temp, path).is_err() {
-        // Windows rename fails when the destination exists.
-        let _ = fs::remove_file(path);
-        if fs::rename(&temp, path).is_err() {
-            let _ = fs::remove_file(&temp);
-        }
+        let _ = fs::remove_file(&temp);
     }
-    let done = fs::metadata(path)
-        .map(|meta| meta.len() == bytes.len() as u64)
-        .unwrap_or(false);
-    if done {
+    if fs::read(path).map(|data| data == bytes).unwrap_or(false) {
         Ok(())
     } else {
         Err(format!("could not unpack {}", path.display()))
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
 fn unpack_backend() -> Result<PathBuf, String> {
     let folder = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -111,21 +106,30 @@ fn unpack_backend() -> Result<PathBuf, String> {
     let tag = embedded_backend_tag();
     let current = format!("ardvark-backend-{tag}.exe");
     let path = folder.join(&current);
-    write_if_changed(&path, EMBEDDED_BACKEND)?;
-    let _ = write_if_changed(&folder.join("config.jsonc"), EMBEDDED_DEFAULT_CONFIG);
+    ensure_unpacked(&path, EMBEDDED_BACKEND)?;
+    let _ = ensure_unpacked(&folder.join("config.jsonc"), EMBEDDED_DEFAULT_CONFIG);
     // The backend looks for fonts next to itself.
     let fonts = folder.join("fonts");
     let _ = fs::create_dir_all(&fonts);
     for (name, bytes) in EMBEDDED_OVERLAY_FONTS {
-        let _ = write_if_changed(&fonts.join(name), bytes);
+        let _ = ensure_unpacked(&fonts.join(name), bytes);
     }
-    // Drop copies from older app versions; one that is still running stays.
+    // Drop backends from older app versions; a running one stays. Temp files
+    // left by a crashed start are removed after an hour.
     if let Ok(entries) = fs::read_dir(&folder) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let stale = name.starts_with("ardvark-backend-") && name != current;
-            if stale || name.ends_with(".tmp") {
+            let old_backend =
+                name.starts_with("ardvark-backend-") && name.ends_with(".exe") && name != current;
+            let old_temp = name.ends_with(".tmp")
+                && entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|time| time.elapsed().ok())
+                    .is_some_and(|age| age >= Duration::from_secs(3600));
+            if old_backend || old_temp {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -135,28 +139,29 @@ fn unpack_backend() -> Result<PathBuf, String> {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn backend_path() -> Result<PathBuf, String> {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
     {
-        // Debug builds: the cargo target dir is below frontend/src-tauri and the
+        return unpack_backend();
+    }
+
+    #[cfg(all(target_os = "windows", debug_assertions))]
+    {
+        // Dev builds: the cargo target dir is below frontend/src-tauri and the
         // CMake output is below ardvark-win/backend/build/bin, so a backend
         // rebuild does not need a Rust rebuild.
-        if cfg!(debug_assertions) {
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(folder) = exe.parent() {
-                    for folder in folder.ancestors() {
-                        for candidate in [
-                            folder.join("backend/build/bin/ardvark-backend.exe"),
-                            folder.join("build/bin/ardvark-backend.exe"),
-                        ] {
-                            if candidate.is_file() {
-                                return Ok(candidate);
-                            }
-                        }
-                    }
+        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        let folder = exe.parent().ok_or("app path has no parent folder")?;
+        for folder in folder.ancestors() {
+            for candidate in [
+                folder.join("backend/build/bin/ardvark-backend.exe"),
+                folder.join("build/bin/ardvark-backend.exe"),
+            ] {
+                if candidate.is_file() {
+                    return Ok(candidate);
                 }
             }
         }
-        return unpack_backend();
+        return Err("backend executable was not found (run backend\\build.bat first)".into());
     }
 
     #[cfg(target_os = "macos")]
@@ -186,7 +191,14 @@ fn start_backend() -> Result<(), String> {
         return Ok(());
     }
 
-    let path = backend_path()?;
+    let path = match backend_path() {
+        Ok(path) => path,
+        Err(first) => {
+            // A concurrent start can hold a file for a moment; try once more.
+            std::thread::sleep(Duration::from_millis(500));
+            backend_path().map_err(|_| first)?
+        }
+    };
     let mut command = Command::new(path);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(target_os = "windows")]
