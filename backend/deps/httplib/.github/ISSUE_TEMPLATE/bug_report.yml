@@ -1,0 +1,55 @@
+name: Bug report
+description: Something does not work as it should
+body:
+  - type: textarea
+    id: program
+    attributes:
+      label: Smallest program that shows the problem
+      description: Include the request or response that triggers it, if it matters.
+      render: cpp
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What you expected, and what happened
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Please try the latest master too, as the problem may already be fixed.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      value: |
+        - OS:
+        - Compiler:
+        - TLS library and version (or none):
+        - CPPHTTPLIB_* macros:
+    validations:
+      required: true
+  - type: dropdown
+    id: found
+    attributes:
+      label: How you found it
+      options:
+        - While using the library in an application
+        - By testing, reviewing, fuzzing or AI analysis
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Where it matters in practice
+      description: Who runs into this, doing what, and why they cannot easily avoid it. See [what gets fixed](https://github.com/yhirose/cpp-httplib/blob/master/CONTRIBUTING.md#what-gets-fixed).
+    validations:
+      required: true
+  - type: textarea
+    id: fix
+    attributes:
+      label: A fix, if you have one in mind

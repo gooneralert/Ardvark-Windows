@@ -1,0 +1,16 @@
+# build output
+backend/build/
+frontend/dist/
+frontend/src-tauri/target/
+frontend/src-tauri/gen/schemas/
+frontend/node_modules/
+
+# editor / os
+.vs/
+*.user
+Thumbs.db
+.DS_Store
+
+# vendored dependency test data and prebuilt example libs
+backend/deps/httplib/test/
+backend/third_party/imgui/examples/
