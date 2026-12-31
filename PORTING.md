@@ -457,3 +457,20 @@ hover over the menu). `rbx_window.c` now toggles click-through itself in
 `setMouseEvents`: `WS_EX_LAYERED | WS_EX_TRANSPARENT` pass the mouse through
 to Roblox; both bits are needed because the WebView2 child window still takes
 the hit test with `WS_EX_TRANSPARENT` alone.
+
+Phantom Forces apply speed (Windows-only, on top of mac 808d87b): mac
+rebuilds the whole Luau heap whenever the PF item list changes (one scan per
+mod toggle; ~1.1 s on the Windows client). `luagc::setgc` now accepts a NaN
+target as "parked" (`parked()` in setgc.cpp): the item's hits stay cached and
+valid, nothing is written or zeroed, and switching it back on zeroes deep
+recoil roots on the next pass (`Entry::active`). `pfmods::buildItems` always
+emits every PF key with NaN for off mods, so a toggle only changes values and
+never the list shape. `sameItems()` therefore compares only the key shape
+(isBool/deep/bucket/sub), not num/flag, which also stops Fisch `big_bar_pct`
+slider changes from rescanning. The first scan is faster too: `rebuild()`
+splits the 0x30 pages over <=6 worker threads (each gets its own memory Target
+and ScanSink; hits/ptrToItem merge afterwards), key-string matching reads the
+length + 12 prefix bytes in one call (`matchKey` with a shared sharded
+`TextCache`), non-table `blockSig` hashes 8-byte words, and progress is fed
+from an atomic page counter. Windows still has no mac `requireAll`/`matchOnly`
+(Fisch min-bar) setgc mode; keep the `bucket` path when porting setgc.cpp.

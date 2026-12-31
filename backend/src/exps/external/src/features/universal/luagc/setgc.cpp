@@ -5,12 +5,17 @@
 // place.
 #include "dm.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace luagc {
@@ -515,6 +520,41 @@ bool readTstring(uptr ts, std::string& out) {
     return len == 0 || readBytes(ts + Offsets::LuauObject::string_data, out.data(), len);
 }
 
+// Match a Luau string object against the item keys with one small read of the
+// length and the first bytes of the text. Only a key longer than the head does
+// one more full read to compare the rest. readable reports whether the string
+// header could be read, so a readable miss can be cached too.
+int matchKey(uptr ts, const std::vector<Item>& items, bool& readable) {
+    readable = false;
+    if (!plausible(ts))
+        return -1;
+    constexpr size_t kSkip = Offsets::LuauObject::string_data - Offsets::LuauObject::string_len;
+    constexpr size_t kHead = 16;
+    static_assert(kSkip >= 4 && kSkip < kHead, "string length and data must be next to each other");
+    constexpr size_t kPrefix = kHead - kSkip;
+    uint8_t head[kHead];
+    if (!readBytes(ts + Offsets::LuauObject::string_len, head, sizeof(head)))
+        return -1;
+    readable = true;
+    uint32_t len = 0;
+    std::memcpy(&len, head, 4);
+    if (len == 0 || len > 0x10000)
+        return -1;
+    const uint8_t* prefix = head + kSkip;
+    const size_t inHead = std::min<size_t>(len, kPrefix);
+    for (size_t i = 0; i < items.size(); ++i) {
+        const std::string& key = items[i].key;
+        if (key.size() != len || std::memcmp(prefix, key.data(), inHead) != 0)
+            continue;
+        if (len <= kPrefix)
+            return (int)i;
+        std::string text;
+        if (readTstring(ts, text) && text == key)
+            return (int)i;
+    }
+    return -1;
+}
+
 std::vector<Page> allPages() {
     std::vector<Page> out;
     const std::vector<uptr> list = globals();
@@ -546,12 +586,13 @@ struct Hit {
 struct Entry {
     std::string key;
     bool isBool = false;
-    double num = 0;
-    bool flag = false;
     bool deep = false;
     bool bucket = false;
     std::string sub;
     std::vector<Hit> hits;
+    // False while the item is parked (NaN target): its hits stay cached, and
+    // switching it on zeroes deep roots right away again.
+    bool active = true;
 };
 
 struct PageHdr {
@@ -609,8 +650,66 @@ struct SetCache {
     uint64_t deepZeroedTotal = 0;
 };
 
+// Shared key-string cache for the rebuild workers: key-string pointer -> item
+// index (-1 when no item matches). A readable miss is cached too, so a shared
+// key string is read once by the workers instead of once per worker. Sharded
+// so the workers rarely wait on each other.
+struct TextCache {
+    static constexpr size_t kShards = 32;
+    static constexpr size_t kCap = 200000;
+    struct Shard {
+        std::mutex lock;
+        std::unordered_map<uptr, int> map;
+    };
+    std::array<Shard, kShards> shards;
+    std::atomic<size_t> entries{0};
+
+    bool find(uptr key, int& out) {
+        Shard& shard = shards[(key >> 4) % kShards];
+        std::lock_guard hold(shard.lock);
+        auto it = shard.map.find(key);
+        if (it == shard.map.end())
+            return false;
+        out = it->second;
+        return true;
+    }
+    void add(uptr key, int value) {
+        if (entries.load(std::memory_order_relaxed) >= kCap)
+            return;
+        Shard& shard = shards[(key >> 4) % kShards];
+        std::lock_guard hold(shard.lock);
+        if (shard.map.emplace(key, value).second)
+            entries.fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
+// Where scanTable() stores what it finds: directly in a SetCache for the
+// single-thread scans, or in one worker's local sink during a rebuild, which
+// is merged into the cache after the workers finish.
+struct CacheSink {
+    explicit CacheSink(SetCache& cache) : c(cache) {}
+    std::unordered_map<uptr, int>& ptr() { return c.ptrToItem; }
+    std::vector<Hit>& hitsFor(size_t i) { return c.entries[i].hits; }
+    SetCache& c;
+};
+
+struct ScanSink {
+    explicit ScanSink(size_t count) : hits(count) {}
+    std::unordered_map<uptr, int>& ptr() { return ptrToItem; }
+    std::vector<Hit>& hitsFor(size_t i) { return hits[i]; }
+    std::unordered_map<uptr, int> ptrToItem;
+    std::vector<std::vector<Hit>> hits;
+};
+
 std::mutex setLock;
 std::vector<SetCache> setCaches;
+
+// A numeric item with a NaN target is parked: its hits stay cached and valid,
+// but nothing is written or zeroed for it. PF mods use this to keep one fixed
+// item list while mods are toggled off and on, so a toggle never scans the heap.
+bool parked(const Item& it) {
+    return !it.isBool && std::isnan(it.num);
+}
 
 bool sameItems(const std::vector<Entry>& entries, const std::vector<Item>& items) {
     if (entries.size() != items.size())
@@ -618,10 +717,12 @@ bool sameItems(const std::vector<Entry>& entries, const std::vector<Item>& items
     for (size_t i = 0; i < items.size(); ++i) {
         const Entry& e = entries[i];
         const Item& it = items[i];
-        if (e.key != it.key || e.isBool != it.isBool || e.flag != it.flag || e.deep != it.deep ||
+        // Only the key shape decides which hits a cache holds. Target values
+        // (num, flag) are read from the fresh item list on every pass, so a
+        // value change (a slider, or a mod switched off/on) reuses the cache
+        // instead of forcing a full heap scan.
+        if (e.key != it.key || e.isBool != it.isBool || e.deep != it.deep ||
             e.bucket != it.bucket || e.sub != it.sub)
-            return false;
-        if (!it.isBool && e.num != it.num)
             return false;
     }
     return true;
@@ -668,12 +769,21 @@ uint64_t blockSig(const uint8_t* b) {
         add(b + 0x10, 8);
         add(b + 0x20, 16);
     } else {
-        add(b, 0x30);
+        // Other blocks (mostly strings) hash all 48 bytes; mix them as six
+        // words so a page rescan does not run the byte loop at every block.
+        for (size_t o = 0; o < 0x30; o += 8) {
+            uint64_t w = 0;
+            std::memcpy(&w, b + o, 8);
+            h ^= w;
+            h *= 1099511628211ull;
+            h ^= h >> 29;
+        }
     }
     return h;
 }
 
-void collectKeyString(SetCache& c, const std::vector<Item>& items, uptr addr, const uint8_t* b, uint32_t block) {
+template <class Sink>
+void collectKeyString(Sink& sink, const std::vector<Item>& items, uptr addr, const uint8_t* b, uint32_t block) {
     const size_t data = Offsets::LuauObject::string_data;
     if (block < data + 1)
         return;
@@ -683,7 +793,7 @@ void collectKeyString(SetCache& c, const std::vector<Item>& items, uptr addr, co
         return;
     for (size_t i = 0; i < items.size(); ++i) {
         if (items[i].key.size() == len && std::memcmp(b + data, items[i].key.data(), len) == 0) {
-            c.ptrToItem[addr] = (int)i;
+            sink.ptr()[addr] = (int)i;
             return;
         }
     }
@@ -920,8 +1030,9 @@ bool applyBucket(uptr modifiers, const std::string& name, double target) {
     return true;
 }
 
-int scanTable(SetCache& c, const std::vector<Item>& items, uptr tableAddr, uptr pageAddr, const uint8_t* block,
-    bool allowText, std::unordered_map<uptr, std::string>* textCache, bool verifyBlock) {
+template <class Sink>
+int scanTable(Sink& sink, const std::vector<Item>& items, uptr tableAddr, uptr pageAddr, const uint8_t* block,
+    bool allowText, TextCache* textCache, bool verifyBlock) {
     Table t{};
     if (!tableFromBlock(block, t))
         return 0;
@@ -937,39 +1048,28 @@ int scanTable(SetCache& c, const std::vector<Item>& items, uptr tableAddr, uptr 
             return 0;
     }
     const size_t count = items.size();
+    auto& ptrToItem = sink.ptr();
     int found = 0;
     for (size_t o = 0; o + Offsets::LuauObject::node_size <= nodes.size(); o += Offsets::LuauObject::node_size) {
         if ((nodes[o + Offsets::LuauObject::node_keytt] & 0xF) != tvString)
             continue;
         const uptr ks = u64(&nodes[o + Offsets::LuauObject::node_key]);
         int ki = -1;
-        auto pit = c.ptrToItem.find(ks);
-        if (pit != c.ptrToItem.end() && pit->second >= 0 && (size_t)pit->second < count)
+        auto pit = ptrToItem.find(ks);
+        if (pit != ptrToItem.end() && pit->second >= 0 && (size_t)pit->second < count)
             ki = pit->second;
         if (ki < 0 && allowText) {
-            std::string txt;
-            bool have = false;
-            if (textCache) {
-                auto it = textCache->find(ks);
-                if (it != textCache->end()) {
-                    txt = it->second;
-                    have = true;
-                } else if (readTstring(ks, txt)) {
-                    have = true;
-                    if (textCache->size() < 200000)
-                        textCache->emplace(ks, txt);
-                }
-            } else {
-                have = readTstring(ks, txt);
+            int matched = -1;
+            const bool cached = textCache && textCache->find(ks, matched);
+            if (!cached) {
+                bool readable = false;
+                matched = matchKey(ks, items, readable);
+                if (textCache && readable)
+                    textCache->add(ks, matched);
             }
-            if (have) {
-                for (size_t i = 0; i < count; ++i) {
-                    if (items[i].key == txt) {
-                        ki = (int)i;
-                        c.ptrToItem[ks] = ki;
-                        break;
-                    }
-                }
+            if (matched >= 0 && (size_t)matched < count) {
+                ki = matched;
+                ptrToItem[ks] = ki;
             }
         }
         if (ki < 0)
@@ -992,7 +1092,7 @@ int scanTable(SetCache& c, const std::vector<Item>& items, uptr tableAddr, uptr 
             h.page = pageAddr;
             h.lsz = t.lsz;
             h.fresh = true;
-            c.entries[(size_t)ki].hits.push_back(h);
+            sink.hitsFor((size_t)ki).push_back(h);
             ++found;
             continue;
         }
@@ -1002,7 +1102,8 @@ int scanTable(SetCache& c, const std::vector<Item>& items, uptr tableAddr, uptr 
             // the table) and validateAndWrite retries the bucket write every
             // call.
             if (kind == ttTable) {
-                applyBucket(u64(&nodes[o]), it.sub, it.num);
+                if (!parked(it))
+                    applyBucket(u64(&nodes[o]), it.sub, it.num);
                 Hit h;
                 h.table = tableAddr;
                 h.node = t.node;
@@ -1010,7 +1111,7 @@ int scanTable(SetCache& c, const std::vector<Item>& items, uptr tableAddr, uptr 
                 h.keyStr = ks;
                 h.page = pageAddr;
                 h.lsz = t.lsz;
-                c.entries[(size_t)ki].hits.push_back(h);
+                sink.hitsFor((size_t)ki).push_back(h);
                 ++found;
             }
             continue;
@@ -1023,14 +1124,16 @@ int scanTable(SetCache& c, const std::vector<Item>& items, uptr tableAddr, uptr 
             h.keyStr = ks;
             h.page = pageAddr;
             h.lsz = t.lsz;
-            c.entries[(size_t)ki].hits.push_back(h);
+            sink.hitsFor((size_t)ki).push_back(h);
             ++found;
         }
     }
     return found;
 }
 
-void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, uptr game) {
+void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, uptr game, Progress* progress) {
+    if (progress)
+        progress->reset();
     c = SetCache{};
     c.pid = pid;
     c.base = base;
@@ -1039,8 +1142,6 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
         Entry e;
         e.key = item.key;
         e.isBool = item.isBool;
-        e.num = item.num;
-        e.flag = item.flag;
         e.deep = item.deep;
         e.bucket = item.bucket;
         e.sub = item.sub;
@@ -1059,11 +1160,11 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
     if (c.globals.empty())
         return;
 
-    const std::vector<Page> list = allPages();
-    std::unordered_map<uptr, std::string> textCache;
-    std::vector<uint8_t> buf;
     const size_t dataOff = Offsets::LuauObject::page_data;
-    for (const Page& pg : list) {
+    // Keep only the pages this scan can read, so the workers never touch a
+    // page that is too small, too large or holds a different block size.
+    std::vector<Page> workPages;
+    for (const Page& pg : allPages()) {
         if (pg.block != 0x30)
             continue;
         if (pg.size <= dataOff || pg.size > 0x400000)
@@ -1071,31 +1172,108 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
         const size_t count = (pg.size - dataOff) / pg.block;
         if (count < 1 || count > 0x20000)
             continue;
-        PageHdr before{};
-        const bool beforeOk = readHdr(pg.addr, before) && before.block == 0x30;
-        buf.resize(count * pg.block);
-        if (!readBytes(pg.addr + dataOff, buf.data(), buf.size()))
-            continue;
-        PageSnap snap;
-        snap.addr = pg.addr;
-        snap.size = pg.size;
-        snap.hashes.assign(count, 0);
-        for (size_t i = 0; i < count; ++i) {
-            const uint8_t* b = buf.data() + i * pg.block;
-            const uptr addr = pg.addr + dataOff + i * pg.block;
-            snap.hashes[i] = blockSig(b);
-            const uint8_t tt = b[Offsets::LuauObject::tt];
-            if (tt == ttString)
-                collectKeyString(c, items, addr, b, pg.block);
-            if (tt == ttTable)
-                scanTable(c, items, addr, pg.addr, b, true, &textCache, false);
+        workPages.push_back(pg);
+    }
+    // One extra step is the write phase that follows the page scan, so the bar
+    // never shows 100% before the values are written.
+    const int steps = static_cast<int>(workPages.size()) + 1;
+
+    // The scan is dominated by small reads and block hashing, so the pages are
+    // split over a few workers. Each worker fills its own hit sink and key
+    // cache; everything merges into the cache after all workers finish.
+    const unsigned hardware = std::thread::hardware_concurrency();
+    size_t workers = 1;
+    if (workPages.size() >= 16 && hardware > 1)
+        workers = std::clamp<size_t>(hardware - 1, 1, 6);
+    workers = std::min(workers, workPages.size());
+    if (workers < 1)
+        workers = 1;
+    std::atomic<size_t> nextPage{0};
+    std::atomic<int> donePages{0};
+    std::vector<ScanSink> sinks;
+    sinks.reserve(workers);
+    for (size_t i = 0; i < workers; ++i)
+        sinks.emplace_back(items.size());
+    std::vector<std::vector<std::pair<uptr, PageSnap>>> snaps(workers);
+    TextCache textCache;
+
+    auto work = [&](size_t wi) {
+        ScanSink& sink = sinks[wi];
+        auto& localSnaps = snaps[wi];
+        std::vector<uint8_t> buf;
+        for (;;) {
+            const size_t index = nextPage.fetch_add(1);
+            if (index >= workPages.size())
+                break;
+            const Page& pg = workPages[index];
+            const size_t count = (pg.size - dataOff) / pg.block;
+            PageHdr before{};
+            const bool beforeOk = readHdr(pg.addr, before) && before.block == 0x30;
+            buf.resize(count * pg.block);
+            PageHdr after{};
+            if (readBytes(pg.addr + dataOff, buf.data(), buf.size())) {
+                PageSnap snap;
+                snap.addr = pg.addr;
+                snap.size = pg.size;
+                snap.hashes.assign(count, 0);
+                for (size_t i = 0; i < count; ++i) {
+                    const uint8_t* b = buf.data() + i * pg.block;
+                    const uptr addr = pg.addr + dataOff + i * pg.block;
+                    snap.hashes[i] = blockSig(b);
+                    const uint8_t tt = b[Offsets::LuauObject::tt];
+                    if (tt == ttString)
+                        collectKeyString(sink, items, addr, b, pg.block);
+                    if (tt == ttTable)
+                        scanTable(sink, items, addr, pg.addr, b, true, &textCache, false);
+                }
+                if (beforeOk && readHdr(pg.addr, after) && after.block == 0x30 && pageSig(before) == pageSig(after)) {
+                    snap.sig = pageSig(after);
+                    snap.hasData = true;
+                }
+                localSnaps.emplace_back(pg.addr, std::move(snap));
+            }
+            if (progress)
+                progress->set(donePages.fetch_add(1) + 1, steps);
         }
-        PageHdr after{};
-        if (beforeOk && readHdr(pg.addr, after) && after.block == 0x30 && pageSig(before) == pageSig(after)) {
-            snap.sig = pageSig(after);
-            snap.hasData = true;
+    };
+
+    if (workers == 1) {
+        work(0);
+    } else {
+        // Worker threads do not inherit the calling thread's memory target, so
+        // each one points at the same process for its small reads.
+        memory::Target target{};
+        target.handle = memory::processHandle();
+        target.pid = pid;
+        target.base = base;
+        target.arch = CPU_TYPE_X86_64;
+        std::vector<std::thread> threads;
+        threads.reserve(workers - 1);
+        for (size_t wi = 1; wi < workers; ++wi) {
+            try {
+                threads.emplace_back([&, wi, target]() mutable {
+                    memory::use(&target);
+                    work(wi);
+                });
+            } catch (...) {
+                break;
+            }
         }
-        c.pages.emplace(pg.addr, std::move(snap));
+        work(0);
+        for (auto& thread : threads)
+            thread.join();
+    }
+
+    for (size_t wi = 0; wi < workers; ++wi) {
+        for (const auto& kv : sinks[wi].ptrToItem)
+            c.ptrToItem.emplace(kv.first, kv.second);
+        for (size_t i = 0; i < c.entries.size() && i < items.size(); ++i) {
+            auto& from = sinks[wi].hits[i];
+            auto& to = c.entries[i].hits;
+            to.insert(to.end(), std::make_move_iterator(from.begin()), std::make_move_iterator(from.end()));
+        }
+        for (auto& page : snaps[wi])
+            c.pages.emplace(page.first, std::move(page.second));
     }
     c.needText = !allKeysKnown(c, items);
 }
@@ -1149,7 +1327,11 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs)
     int wrote = 0;
     for (size_t i = 0; i < c.entries.size() && i < items.size(); ++i) {
         const Item& it = items[i];
-        auto& hits = c.entries[i].hits;
+        Entry& entry = c.entries[i];
+        const bool off = parked(it);
+        const bool activated = !entry.active && !off;
+        entry.active = !off;
+        auto& hits = entry.hits;
         size_t keep = 0;
         for (size_t k = 0; k < hits.size(); ++k) {
             Hit h = hits[k];
@@ -1200,7 +1382,12 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs)
                     deadTables.push_back(h.table);
                 continue;
             }
-            if (it.bucket) {
+            if (off) {
+                // Parked mod: keep the hit so switching it on is instant.
+                ++valid;
+                hits[keep++] = h;
+                continue;
+            } else if (it.bucket) {
                 if (!applyBucket(u64(node), it.sub, it.num)) {
                     // The reel table is alive but its modifier list is not
                     // readable yet (or was rebuilt); keep the hit and retry on
@@ -1211,7 +1398,7 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs)
                 ++c.valueOkLast;
                 ++valid;
             } else if (it.deep) {
-                if (h.fresh || ((deepSeen + c.deepPass) % kDeepRefresh) == 0) {
+                if (h.fresh || activated || ((deepSeen + c.deepPass) % kDeepRefresh) == 0) {
                     h.fresh = false;
                     c.deepZeroedLast += (uint64_t)zeroRecoil(u64(node));
                 }
@@ -1241,7 +1428,8 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs)
         if (!readBytes(table, b, sizeof(b)) || b[Offsets::LuauObject::tt] != ttTable)
             continue;
         removeTableHits(c, table);
-        const size_t found = scanTable(c, items, table, 0, b, c.needText, nullptr, true);
+        CacheSink sink{c};
+        const size_t found = scanTable(sink, items, table, 0, b, c.needText, nullptr, true);
         if (!found)
             addWatch(c, table, 0, b, nowMs);
     }
@@ -1428,7 +1616,8 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
             }
             removeTableHits(c, addr);
             c.watch.erase(addr);
-            const size_t found = scanTable(c, items, addr, p, b, c.needText, nullptr, true);
+            CacheSink sink{c};
+            const size_t found = scanTable(sink, items, addr, p, b, c.needText, nullptr, true);
             if (!found)
                 addWatch(c, addr, p, b, nowMs);
         }
@@ -1470,7 +1659,8 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
         w.lsz = t.lsz;
         w.expires = nowMs + 1200;
         removeTableHits(c, w.table);
-        const size_t found = scanTable(c, items, w.table, w.page, b, true, nullptr, true);
+        CacheSink sink{c};
+        const size_t found = scanTable(sink, items, w.table, w.page, b, true, nullptr, true);
         if (found) {
             it = c.watch.erase(it);
             continue;
@@ -1485,16 +1675,27 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
 
 } // namespace
 
-int setgc(const std::vector<Item>& items) {
+int setgc(const std::vector<Item>& items, Progress* progress) {
     if (items.empty())
         return 0;
 
     const pid_t pid = memory::processId();
     const uptr base = memory::base();
     const uptr game = gov::game(base);
-    if (!game)
+    if (!game) {
+        if (progress)
+            progress->finish();
         return 0;
+    }
     std::lock_guard hold(setLock);
+    // Every return below ends the pass, so close the progress bar.
+    struct Finish {
+        Progress* p;
+        ~Finish() {
+            if (p)
+                p->finish();
+        }
+    } finish{progress};
 
     setCaches.erase(std::remove_if(setCaches.begin(), setCaches.end(), [&](const SetCache& c) {
         return c.pid != pid || c.base != base || c.game != game;
@@ -1521,7 +1722,7 @@ int setgc(const std::vector<Item>& items) {
     const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     if (!cache->init) {
-        rebuild(*cache, items, pid, base, game);
+        rebuild(*cache, items, pid, base, game, progress);
         if (cache->globals.empty())
             return 0;
         return validateAndWrite(*cache, items, nowMs);
@@ -1529,14 +1730,14 @@ int setgc(const std::vector<Item>& items) {
     if (cache->globals.empty()) {
         if (std::chrono::steady_clock::now() - cache->lastFull < std::chrono::milliseconds(500))
             return 0;
-        rebuild(*cache, items, pid, base, game);
+        rebuild(*cache, items, pid, base, game, progress);
         if (cache->globals.empty())
             return 0;
         return validateAndWrite(*cache, items, nowMs);
     }
     const int result = incremental(*cache, items, nowMs);
     if (result < 0) {
-        rebuild(*cache, items, pid, base, game);
+        rebuild(*cache, items, pid, base, game, progress);
         if (cache->globals.empty())
             return 0;
         return validateAndWrite(*cache, items, nowMs);
@@ -1553,7 +1754,11 @@ std::vector<int> hitCounts(const std::vector<Item>& items) {
     const uptr game = gov::game(base);
     if (!game)
         return out;
-    std::lock_guard hold(setLock);
+    // A running setgc() pass holds the lock for its whole scan. Status
+    // requests must still answer, so skip the counters instead of waiting.
+    std::unique_lock hold(setLock, std::try_to_lock);
+    if (!hold.owns_lock())
+        return out;
     for (const SetCache& c : setCaches) {
         if (c.pid != pid || c.base != base || c.game != game || !sameItems(c.entries, items))
             continue;
@@ -1573,7 +1778,11 @@ CacheStats stats(const std::vector<Item>& items) {
     const uptr game = gov::game(base);
     if (!game)
         return out;
-    std::lock_guard hold(setLock);
+    // A running setgc() pass holds the lock for its whole scan. Status
+    // requests must still answer, so skip the counters instead of waiting.
+    std::unique_lock hold(setLock, std::try_to_lock);
+    if (!hold.owns_lock())
+        return out;
     for (const SetCache& c : setCaches) {
         if (c.pid != pid || c.base != base || c.game != game || !sameItems(c.entries, items))
             continue;
