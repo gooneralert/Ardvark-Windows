@@ -558,14 +558,87 @@ int matchKey(uptr ts, const std::vector<Item>& items, const std::vector<char>* t
     return -1;
 }
 
+// One 16-byte read checks a string object's length and text prefix against a
+// key; only keys longer than the prefix need a second full read. Used to
+// recheck ptrToItem() entries in incremental() without two or three reads per
+// entry.
+bool keyTextMatches(uptr ts, const std::string& key) {
+    if (!plausible(ts))
+        return false;
+    constexpr size_t kSkip = Offsets::LuauObject::string_data - Offsets::LuauObject::string_len;
+    constexpr size_t kHead = 16;
+    static_assert(kSkip >= 4 && kSkip < kHead, "string length and data must be next to each other");
+    constexpr size_t kPrefix = kHead - kSkip;
+    uint8_t head[kHead];
+    if (!readBytes(ts + Offsets::LuauObject::string_len, head, sizeof(head)))
+        return false;
+    uint32_t len = 0;
+    std::memcpy(&len, head, 4);
+    if ((size_t)len != key.size())
+        return false;
+    const size_t inHead = std::min<size_t>(len, kPrefix);
+    if (std::memcmp(head + kSkip, key.data(), inHead) != 0)
+        return false;
+    if (len <= kPrefix)
+        return true;
+    std::string text;
+    return readTstring(ts, text) && text == key;
+}
+
 std::vector<Page> allPages() {
     std::vector<Page> out;
     const std::vector<uptr> list = globals();
-    std::unordered_set<uptr> seen;
+    // queued = in todo or already read; okPages = readPage succeeded, so the
+    // page's links (including page_next_all) are already followed. A head
+    // qword that only looks plausible stays out of okPages until it is read,
+    // so a failed candidate cannot cut a page chain short.
+    std::unordered_set<uptr> queued;
+    std::unordered_set<uptr> okPages;
+    std::vector<uptr> todo;
+    auto consider = [&](uptr addr) {
+        if (plausible(addr) && queued.insert(addr).second)
+            todo.push_back(addr);
+    };
     for (uptr g : list) {
-        for (const Page& p : pages(g)) {
-            if (seen.insert(p.addr).second)
-                out.push_back(p);
+        // Same page sources as pages(g), but a page already reached through
+        // another global (Actor VMs can share page chains) is not walked or
+        // read again.
+        uptr head[0x300 / 8]{};
+        if (readBytes(g, head, sizeof(head))) {
+            for (uptr p : head)
+                consider(p);
+        }
+        auto walkRoot = [&](uptr root) {
+            uptr p = 0;
+            if (!read(g + root, p))
+                return;
+            for (int i = 0; i < 20000 && plausible(p); ++i) {
+                if (okPages.count(p) || !queued.insert(p).second)
+                    break;
+                todo.push_back(p);
+                uptr next = 0;
+                if (!read(p + Offsets::LuauGlobal::page_next_all, next) || next == p)
+                    break;
+                p = next;
+            }
+        };
+        walkRoot(Offsets::LuauGlobal::gcopages);
+        walkRoot(Offsets::LuauGlobal::gcopages_large);
+        for (uptr i = 0; i < (uptr)Offsets::LuauGlobal::gcopages_domain_count; ++i)
+            walkRoot(Offsets::LuauGlobal::gcopages_domains + i * Offsets::LuauGlobal::gcopages_domain_stride);
+    }
+    while (!todo.empty()) {
+        uptr addr = todo.back();
+        todo.pop_back();
+        Page page{};
+        uptr links[4]{};
+        if (!readPage(addr, page, links))
+            continue;
+        okPages.insert(addr);
+        out.push_back(page);
+        for (uptr link : links) {
+            if (link)
+                consider(link);
         }
     }
     return out;
@@ -586,6 +659,20 @@ struct Hit {
     bool fresh = false;
 };
 
+// A 4-number layer table found under a deep "recoil" root. Cached per root
+// so later zeroing passes only re-read these tables, not the whole graph.
+struct DeepTable {
+    uptr addr = 0;
+    uptr node = 0;
+    uptr array = 0;
+    uint8_t lsz = 0;
+};
+
+struct DeepCacheEntry {
+    Table root;
+    std::vector<DeepTable> tables;
+};
+
 struct Entry {
     std::string key;
     bool isBool = false;
@@ -593,6 +680,9 @@ struct Entry {
     bool bucket = false;
     std::string sub;
     std::vector<Hit> hits;
+    // Deep items: layer tables last found under each root table, so a re-zero
+    // only checks those tables instead of walking the whole table graph.
+    std::unordered_map<uptr, DeepCacheEntry> deepCache;
     // False while the item is parked (NaN target): its hits stay cached, and
     // switching it on zeroes deep roots right away again.
     bool active = true;
@@ -657,6 +747,15 @@ struct SetCache {
     uint64_t valueOkLast = 0;
     uint64_t deepZeroedLast = 0;
     uint64_t deepZeroedTotal = 0;
+    // Stage timings of the last rebuild / validate pass (see stats()).
+    double lastRebuildMs = 0;
+    double lastIncrementalMs = 0;
+    double lastPrepassMs = 0;
+    double lastScanMs = 0;
+    double lastValidateMs = 0;
+    double lastDeepMs = 0;
+    double lastDeadMs = 0;
+    size_t lastPages = 0;
 };
 
 // Shared key-string cache for the rebuild workers: key-string pointer -> item
@@ -925,7 +1024,7 @@ void addWatch(SetCache& c, uptr table, uptr page, const uint8_t* block, int64_t 
 // parseTable() accepts that dummy node for them and their hash-node walk is
 // skipped; only the array part is read.
 // Returns how many impulse slots were written to 0.
-int zeroRecoil(uptr root) {
+int zeroRecoil(uptr root, std::vector<DeepTable>* out = nullptr) {
     std::unordered_set<uptr> seen;
     std::vector<uptr> todo;
     todo.push_back(root);
@@ -952,6 +1051,8 @@ int zeroRecoil(uptr root) {
                     layer = (vtt & 0xF) == tvNumber;
                 }
                 if (layer) {
+                    if (out)
+                        out->push_back(DeepTable{addr, t.node, t.array, t.lsz});
                     for (size_t i = 2; i < 4; ++i) {
                         double cur = 0;
                         std::memcpy(&cur, arr + i * 16, 8);
@@ -1006,6 +1107,61 @@ int zeroRecoil(uptr root) {
         }
     }
     return zeroed;
+}
+
+// Zero impulse slots of a cached recoil root. Every cached layer table and
+// the root header are checked first; false means the structure changed and
+// the caller must walk the graph again.
+bool zeroRecoilCached(uptr rootAddr, const DeepCacheEntry& cache, int& zeroed) {
+    uint8_t hdr[0x30];
+    Table rt{};
+    if (!readBytes(rootAddr, hdr, sizeof(hdr)) || !parseTable(hdr, rt, true))
+        return false;
+    if (rt.node != cache.root.node || rt.array != cache.root.array || rt.sizearray != cache.root.sizearray || rt.lsz != cache.root.lsz)
+        return false;
+    for (const DeepTable& dt : cache.tables) {
+        Table cur{};
+        if (!readBytes(dt.addr, hdr, sizeof(hdr)) || !parseTable(hdr, cur, true))
+            return false;
+        if (cur.node != dt.node || cur.array != dt.array || cur.sizearray != 4 || cur.lsz != dt.lsz)
+            return false;
+        if (!plausible(cur.array))
+            return false;
+        uint8_t arr[64];
+        if (!readBytes(cur.array, arr, sizeof(arr)))
+            return false;
+        for (size_t i = 0; i < 4; ++i) {
+            int32_t vtt = 0;
+            std::memcpy(&vtt, arr + i * 16 + 12, 4);
+            if ((vtt & 0xF) != tvNumber)
+                return false;
+        }
+        for (size_t i = 2; i < 4; ++i) {
+            double live = 0;
+            std::memcpy(&live, arr + i * 16, 8);
+            if (live == 0.0)
+                continue;
+            // Recheck the table header and the slot right before the write
+            // like zeroRecoil() does, so a reused table is never zeroed.
+            uint8_t hdr2[0x30];
+            Table again{};
+            if (!readBytes(dt.addr, hdr2, sizeof(hdr2)) || !parseTable(hdr2, again, true) ||
+                again.node != dt.node || again.array != dt.array || again.sizearray != 4 || again.lsz != dt.lsz)
+                return false;
+            uint8_t slot[16];
+            int32_t tag = 0;
+            if (!readBytes(cur.array + (uptr)i * 16, slot, sizeof(slot)))
+                return false;
+            std::memcpy(&tag, slot + 12, 4);
+            std::memcpy(&live, slot, 8);
+            if ((tag & 0xF) != tvNumber || live == 0.0)
+                continue;
+            const double zero = 0.0;
+            if (writeBytes(cur.array + (uptr)i * 16, &zero, sizeof(zero)))
+                ++zeroed;
+        }
+    }
+    return true;
 }
 
 // Find a hash key in a parsed table whose value is a table. Returns false
@@ -1192,10 +1348,12 @@ int scanTable(Sink& sink, const std::vector<Item>& items, uptr tableAddr, uptr p
 // the rest. The bar therefore keeps moving through the write phase after the
 // scan instead of sitting at 99% while hits are checked and written.
 constexpr int kScanHi = 70;
+constexpr int kHitsMid = 90;
 constexpr int kHitsHi = 96;
 constexpr int kWriteHi = 99;
 
 void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, uptr game, Progress* progress) {
+    const auto rbStart = std::chrono::steady_clock::now();
     if (progress)
         progress->reset();
     c = SetCache{};
@@ -1259,30 +1417,85 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
             allowText = true;
         }
     }
-    {
-        KeySink keySink;
-        std::vector<uint8_t> sbuf;
-        for (const Page& pg : all) {
-            if (pg.block < 0x20 || pg.block > kMaxKeyBlock)
-                continue;
-            if (pg.size <= dataOff || pg.size > 0x400000)
-                continue;
-            const size_t count = (pg.size - dataOff) / pg.block;
-            if (count < 1 || count > 0x20000)
-                continue;
-            sbuf.resize(count * pg.block);
-            if (!readBytes(pg.addr + dataOff, sbuf.data(), sbuf.size())) {
-                missedPrepass.insert(pg.addr);
-                continue;
-            }
-            for (size_t i = 0; i < count; ++i) {
-                const uint8_t* b = sbuf.data() + i * pg.block;
-                if (b[Offsets::LuauObject::tt] == ttString)
-                    collectKeyString(keySink, items, pg.addr + dataOff + i * pg.block, b, pg.block);
-            }
-        }
-        preKeys = std::move(keySink.map);
+    const auto rbScanStart = std::chrono::steady_clock::now();
+    std::vector<Page> smallPages;
+    for (const Page& pg : all) {
+        if (pg.block < 0x20 || pg.block > kMaxKeyBlock)
+            continue;
+        if (pg.size <= dataOff || pg.size > 0x400000)
+            continue;
+        const size_t count = (pg.size - dataOff) / pg.block;
+        if (count < 1 || count > 0x20000)
+            continue;
+        smallPages.push_back(pg);
     }
+    // The prepass is split over workers too: each one maps the key strings of
+    // its pages and the maps merge afterwards.
+    {
+        const unsigned keyHw = std::thread::hardware_concurrency();
+        size_t keyWorkers = 1;
+        if (smallPages.size() >= 32 && keyHw > 1)
+            keyWorkers = std::clamp<size_t>(keyHw - 1, 1, 6);
+        keyWorkers = std::min(keyWorkers, smallPages.size());
+        if (keyWorkers < 1)
+            keyWorkers = 1;
+        std::vector<KeySink> keySinks(keyWorkers);
+        std::vector<std::vector<uptr>> missedLists(keyWorkers);
+        std::atomic<size_t> nextSmall{0};
+        auto keyWork = [&](size_t wi) {
+            KeySink& keySink = keySinks[wi];
+            auto& missed = missedLists[wi];
+            std::vector<uint8_t> sbuf;
+            for (;;) {
+                const size_t index = nextSmall.fetch_add(1);
+                if (index >= smallPages.size())
+                    break;
+                const Page& pg = smallPages[index];
+                const size_t count = (pg.size - dataOff) / pg.block;
+                sbuf.resize(count * pg.block);
+                if (!readBytes(pg.addr + dataOff, sbuf.data(), sbuf.size())) {
+                    missed.push_back(pg.addr);
+                    continue;
+                }
+                for (size_t i = 0; i < count; ++i) {
+                    const uint8_t* b = sbuf.data() + i * pg.block;
+                    if (b[Offsets::LuauObject::tt] == ttString)
+                        collectKeyString(keySink, items, pg.addr + dataOff + i * pg.block, b, pg.block);
+                }
+            }
+        };
+        if (keyWorkers == 1) {
+            keyWork(0);
+        } else {
+            memory::Target target{};
+            target.handle = memory::processHandle();
+            target.pid = pid;
+            target.base = base;
+            target.arch = CPU_TYPE_X86_64;
+            std::vector<std::thread> threads;
+            threads.reserve(keyWorkers - 1);
+            for (size_t wi = 1; wi < keyWorkers; ++wi) {
+                try {
+                    threads.emplace_back([&, wi, target]() mutable {
+                        memory::use(&target);
+                        keyWork(wi);
+                    });
+                } catch (...) {
+                    break;
+                }
+            }
+            keyWork(0);
+            for (auto& thread : threads)
+                thread.join();
+        }
+        for (size_t wi = 0; wi < keyWorkers; ++wi) {
+            for (const auto& kv : keySinks[wi].map)
+                preKeys.emplace(kv.first, kv.second);
+            for (uptr page : missedLists[wi])
+                missedPrepass.insert(page);
+        }
+    }
+    const auto rbPreEnd = std::chrono::steady_clock::now();
     // The last step is the write phase that follows the page scan, so the bar
     // never shows the end of the scan span before the values are written.
     const int64_t steps = static_cast<int64_t>(workPages.size()) + 1;
@@ -1378,6 +1591,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
             thread.join();
     }
 
+    const auto rbWorkEnd = std::chrono::steady_clock::now();
     for (size_t wi = 0; wi < workers; ++wi) {
         for (const auto& kv : sinks[wi].ptrToItem)
             c.ptrToItem.emplace(kv.first, kv.second);
@@ -1392,9 +1606,16 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
             c.pages.emplace(page.first, std::move(page.second));
     }
     c.needText = !allKeysKnown(c, items);
+    const auto rbEnd = std::chrono::steady_clock::now();
+    c.lastRebuildMs = std::chrono::duration<double, std::milli>(rbEnd - rbStart).count();
+    c.lastPrepassMs = std::chrono::duration<double, std::milli>(rbPreEnd - rbScanStart).count();
+    c.lastScanMs = std::chrono::duration<double, std::milli>(rbWorkEnd - rbPreEnd).count();
+    c.lastPages = workPages.size();
 }
 
 int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Progress* progress = nullptr) {
+    const auto vStart = std::chrono::steady_clock::now();
+    double deepMs = 0;
     int valid = 0;
     c.valueOkLast = 0;
     c.deepZeroedLast = 0;
@@ -1445,7 +1666,25 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
     constexpr uint64_t kDeepRefresh = 8;
     uint64_t deepSeen = 0;
     int wrote = 0;
-    for (size_t i = 0; i < c.entries.size() && i < items.size(); ++i) {
+    struct DeepTask {
+        uptr root = 0;
+        const DeepCacheEntry* cached = nullptr;
+        size_t entryIndex = 0;
+        bool full = false; // walk the whole graph instead of the cache
+    };
+    std::vector<DeepTask> deepTasks;
+    // Deep entries are validated last, so their parallel zeroing phase has the
+    // last progress span before the dead-table rescans.
+    std::vector<size_t> order;
+    order.reserve(c.entries.size());
+    for (size_t i = 0; i < c.entries.size() && i < items.size(); ++i)
+        if (!c.entries[i].deep)
+            order.push_back(i);
+    for (size_t i = 0; i < c.entries.size() && i < items.size(); ++i)
+        if (c.entries[i].deep)
+            order.push_back(i);
+    for (size_t oi = 0; oi < order.size(); ++oi) {
+        const size_t i = order[oi];
         const Item& it = items[i];
         Entry& entry = c.entries[i];
         const bool off = parked(it);
@@ -1460,13 +1699,13 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
             valid += static_cast<int>(hitCount);
             seenHits += static_cast<int64_t>(hitCount);
             if (progress)
-                progress->set(std::min(seenHits, totalHits), totalHits, kScanHi, kHitsHi);
+                progress->set(std::min(seenHits, totalHits), totalHits, kScanHi, kHitsMid);
             continue;
         }
         size_t keep = 0;
         for (size_t k = 0; k < hitCount; ++k) {
             if (progress && (k & 511) == 511)
-                progress->set(seenHits + (int64_t)k + 1, totalHits, kScanHi, kHitsHi);
+                progress->set(seenHits + (int64_t)k + 1, totalHits, kScanHi, kHitsMid);
             Hit h = hits[k];
             uint8_t node[0x20];
             bool ok = readBytes(h.slot, node, sizeof(node));
@@ -1531,15 +1770,22 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
                 ++c.valueOkLast;
                 ++valid;
             } else if (it.deep) {
-                // Fresh roots zero in the same pass, like mac.
+                // Fresh roots zero in the same pass, like mac. The zeroing runs
+                // after the hit loop, split over worker threads.
                 const bool pending = h.fresh || activated;
                 const bool zero = pending || ((deepSeen + c.deepPass) % kDeepRefresh) == 0;
                 if (zero) {
                     h.fresh = false;
-                    c.deepZeroedLast += (uint64_t)zeroRecoil(u64(node));
-                    // Keep the bar moving while a big recoil set is zeroed.
-                    if (progress)
-                        progress->set(seenHits + (int64_t)k + 1, totalHits, kScanHi, kHitsHi);
+                    const uptr root = u64(node);
+                    const DeepCacheEntry* cached = nullptr;
+                    auto cit = entry.deepCache.find(root);
+                    if (cit != entry.deepCache.end())
+                        cached = &cit->second;
+                    // Every 64th deep check (and each fresh/activated root)
+                    // walks the graph again, so a layer table added under an
+                    // unchanged root header is found and zeroed too.
+                    const bool full = cached == nullptr || pending || ((deepSeen + c.deepPass) % 64) == 0;
+                    deepTasks.push_back(DeepTask{root, full ? nullptr : cached, i, full});
                 }
                 ++deepSeen;
                 ++valid;
@@ -1556,13 +1802,105 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
         hits.resize(keep);
         seenHits += (int64_t)hitCount;
         if (progress)
-            progress->set(std::min(seenHits, totalHits), totalHits, kScanHi, kHitsHi);
+            progress->set(std::min(seenHits, totalHits), totalHits, kScanHi, kHitsMid);
     }
+    // Deep recoil roots: zero the selected roots in parallel. Each root uses
+    // its cached layer tables when they still match; otherwise the graph is
+    // walked again and the cache is rebuilt.
+    const auto deepStart = std::chrono::steady_clock::now();
+    if (!deepTasks.empty()) {
+        struct DeepResult {
+            int zeroed = 0;
+            bool recache = false;
+            bool rootOk = false;
+            Table root{};
+            std::vector<DeepTable> tables;
+        };
+        std::vector<DeepResult> results(deepTasks.size());
+        std::atomic<size_t> nextTask{0};
+        std::atomic<int64_t> doneTasks{0};
+        auto deepWork = [&]() {
+            for (;;) {
+                const size_t index = nextTask.fetch_add(1);
+                if (index >= deepTasks.size())
+                    break;
+                const DeepTask& task = deepTasks[index];
+                DeepResult& res = results[index];
+                bool cachedOk = false;
+                if (!task.full && task.cached) {
+                    int z = 0;
+                    if (zeroRecoilCached(task.root, *task.cached, z)) {
+                        res.zeroed = z;
+                        cachedOk = true;
+                    }
+                }
+                if (!cachedOk) {
+                    std::vector<DeepTable> tables;
+                    res.zeroed = zeroRecoil(task.root, &tables);
+                    res.recache = true;
+                    uint8_t hdr[0x30];
+                    res.rootOk = readBytes(task.root, hdr, sizeof(hdr)) && parseTable(hdr, res.root, true);
+                    res.tables = std::move(tables);
+                }
+                if (progress)
+                    progress->set(doneTasks.fetch_add(1) + 1, (int64_t)deepTasks.size(), kHitsMid, kHitsHi);
+            }
+        };
+        const unsigned hardware = std::thread::hardware_concurrency();
+        size_t deepWorkers = 1;
+        if (deepTasks.size() >= 2 && hardware > 1)
+            deepWorkers = std::clamp<size_t>(hardware - 1, 1, 6);
+        deepWorkers = std::min(deepWorkers, deepTasks.size());
+        if (deepWorkers <= 1) {
+            deepWork();
+        } else {
+            memory::Target target{};
+            target.handle = memory::processHandle();
+            std::vector<std::thread> threads;
+            threads.reserve(deepWorkers - 1);
+            for (size_t wi = 1; wi < deepWorkers; ++wi) {
+                try {
+                    threads.emplace_back([&, target]() mutable {
+                        memory::use(&target);
+                        deepWork();
+                    });
+                } catch (...) {
+                    break;
+                }
+            }
+            deepWork();
+            for (auto& thread : threads)
+                thread.join();
+        }
+        uint64_t zeroedTotal = 0;
+        for (size_t ti = 0; ti < deepTasks.size(); ++ti) {
+            const DeepTask& task = deepTasks[ti];
+            DeepResult& res = results[ti];
+            zeroedTotal += (uint64_t)res.zeroed;
+            if (res.recache) {
+                Entry& entry = c.entries[task.entryIndex];
+                if (res.rootOk)
+                    entry.deepCache[task.root] = DeepCacheEntry{res.root, std::move(res.tables)};
+                else
+                    entry.deepCache.erase(task.root);
+            }
+        }
+        for (Entry& e : c.entries) {
+            if (e.deep && e.deepCache.size() > 8192)
+                e.deepCache.clear();
+        }
+        c.deepZeroedLast += zeroedTotal;
+    }
+    deepMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - deepStart).count();
+    if (progress)
+        progress->set(1, 1, kHitsHi, kHitsHi);
     c.deepPass++;
     c.wroteLast = (uint64_t)wrote;
     c.wroteTotal += (uint64_t)wrote;
     c.deepZeroedTotal += c.deepZeroedLast;
+    const auto deadStart = std::chrono::steady_clock::now();
     std::unordered_set<uptr> seen;
+    TextCache deadText;
     for (size_t di = 0; di < deadTables.size(); ++di) {
         const uptr table = deadTables[di];
         if (progress && (di & 63) == 63)
@@ -1574,17 +1912,22 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
             continue;
         removeTableHits(c, table);
         CacheSink sink{c};
-        const size_t found = scanTable(sink, items, table, 0, b, c.needText, nullptr, nullptr, true);
+        const size_t found = scanTable(sink, items, table, 0, b, c.needText, nullptr, &deadText, true);
         if (!found)
             addWatch(c, table, 0, b, nowMs);
     }
     pruneHitTables(c, std::move(deadTables));
+    const auto vEnd = std::chrono::steady_clock::now();
+    c.lastValidateMs = std::chrono::duration<double, std::milli>(vEnd - vStart).count();
+    c.lastDeepMs = deepMs;
+    c.lastDeadMs = std::chrono::duration<double, std::milli>(vEnd - deadStart).count();
     if (progress)
         progress->set(1, 1, kHitsHi, kWriteHi);
     return valid;
 }
 
 int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
+    const auto incStart = std::chrono::steady_clock::now();
     if (c.globals.empty())
         return -1;
     // Validate and write the hits of the last pass first. A mod toggled in the
@@ -1622,8 +1965,7 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
         }
     }
     for (auto it = c.ptrToItem.begin(); it != c.ptrToItem.end();) {
-        std::string txt;
-        if (it->second < 0 || (size_t)it->second >= items.size() || !readTstring(it->first, txt) || txt != items[it->second].key)
+        if (it->second < 0 || (size_t)it->second >= items.size() || !keyTextMatches(it->first, items[it->second].key))
             it = c.ptrToItem.erase(it);
         else
             ++it;
@@ -1845,6 +2187,7 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
 
     const int result = foundNew ? validateAndWrite(c, items, nowMs) : hits;
     c.needText = !allKeysKnown(c, items);
+    c.lastIncrementalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - incStart).count();
     return result;
 }
 
@@ -1968,6 +2311,14 @@ CacheStats stats(const std::vector<Item>& items) {
         out.valueOkLast = static_cast<int>(c.valueOkLast);
         out.deepZeroedLast = static_cast<int>(c.deepZeroedLast);
         out.deepZeroedTotal = static_cast<int>(c.deepZeroedTotal);
+        out.rebuildMs = c.lastRebuildMs;
+        out.incrementalMs = c.lastIncrementalMs;
+        out.prepassMs = c.lastPrepassMs;
+        out.scanMs = c.lastScanMs;
+        out.validateMs = c.lastValidateMs;
+        out.deepMs = c.lastDeepMs;
+        out.deadMs = c.lastDeadMs;
+        out.pages = static_cast<int>(c.lastPages);
         break;
     }
     return out;

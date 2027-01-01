@@ -207,6 +207,14 @@ std::string state() {
         ",\"deepZeroedTotal\":" + std::to_string(st.deepZeroedTotal) +
         ",\"applying\":" + (applying ? "true" : "false") + ",\"percent\":" + std::to_string(percent) +
         ",\"stalled\":" + (pfStalled ? "true" : "false") +
+        ",\"timings\":{\"rebuildMs\":" + std::to_string(st.rebuildMs) +
+        ",\"incrementalMs\":" + std::to_string(st.incrementalMs) +
+        ",\"prepassMs\":" + std::to_string(st.prepassMs) +
+        ",\"scanMs\":" + std::to_string(st.scanMs) +
+        ",\"validateMs\":" + std::to_string(st.validateMs) +
+        ",\"deepMs\":" + std::to_string(st.deepMs) +
+        ",\"deadMs\":" + std::to_string(st.deadMs) +
+        ",\"pages\":" + std::to_string(st.pages) + "}" +
         ",\"unlock\":{\"enabled\":" + (unlockEnabled ? "true" : "false") +
         ",\"applying\":" + (unlockApplying ? "true" : "false") +
         ",\"percent\":" + std::to_string(unlock.percent) + ",\"hits\":" + std::to_string(unlock.hits) + "},\"keys\":{";

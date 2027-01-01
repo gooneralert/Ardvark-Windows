@@ -492,20 +492,19 @@ not applying after `Progress::kStallMs` (10 s) without any progress, so a
 pass that stops updating can never leave the bar stuck at 99%; /pfmods/state
 carries a `stalled` flag for that state so a report needs no logs.
 
-Aimbot smoothness (mac aac1287 port): `aimbot.sensitivity` (0.05..40) is gone;
-`aimbot.smoothness` (0.05..2, default 1) controls how fast the aim step closes:
-`aimstep::gain(smoothness, last, ...)` uses `rate = 12 / (s * (1 + s))` and
-`1 - exp(-rate * elapsed)`. Old configs migrate on read
-(`pow(sensitivity, -0.25)` rounded to 0.01, invalid -> 1.0) in
-`config.cpp::migrateAimbot()` (parse, State::load) and in the frontend
+Aimbot smoothness (Windows-only, on top of mac aac1287): `aimbot.sensitivity`
+(0.05..40) is gone; `aimbot.smoothness` (0.05..2, default 1) is kept in the
+config and frontend, but it only scales the old Windows aim gain:
+`aimstep::speed(smoothness) = clamp(pow(smoothness, -4), 0.05, 40)` feeds the
+old `aimstep::gain()` (`rate = 6 * sqrt(speed)`, capped at 0.15, and
+`0.15 * sqrt(speed / 20)` above 20), so smoothness 1.0 behaves like the old
+sensitivity 1x default (higher smoothness = slower, lower = faster). Old
+configs migrate on read (`pow(sensitivity, -0.25)` rounded to 0.01, invalid ->
+1.0) in `config.cpp::migrateAimbot()` (parse, State::load) and in the frontend
 `ensure_external_configs` (`src-tauri/src/lib.rs`); PATCH validates 0.05..2.
-Windows mouse aim in `other/input.cpp` is rewritten like the mac one: one
-mouse step in flight at a time (`awaiting` + projection check or 60 ms
-timeout), one scale `k = 0.0030` learned on yaw (`q = appliedYaw /
-expectedYaw`, factor `0.3 + 0.7 * clamp(q, 0.3, 3)`), which targets the
-overshoot/"aimbot messing up" bug. Windows has no raw-mouse tap, so `hwX/hwY`
-stay 0 (clean calibration always). The camera aim path only calls the new
-`gain(smoothness, last)`. No live aimbot test was possible here (Fisch was
+The mac mouse-aim rewrite in `other/input.cpp` and the camera aim change were
+reverted to the previous Windows versions (`ae118ca`); the modes still pass
+`smoothness` into `gain()`. No live aimbot test was possible here (Fisch was
 loaded, not Phantom Forces).
 
 Phantom Forces incremental passes (Windows-only): live Fisch bench (6 workers,
@@ -533,3 +532,22 @@ Changes in setgc.cpp:
   (`valid += hitCount`), so off mods cost no RPM per hit.
 - A config without an `aimbot` section keeps smoothness 1.0 instead of
   clamp(0) = 0.05 (number() returns 0 for a missing key).
+- Phantom Forces apply speed (Windows-only): live PF heaps were not available
+  here (Fisch only), so these changes come from static analysis plus read-only
+  Fisch timings; `/pfmods/state` now has a `timings` object (`rebuildMs`,
+  `incrementalMs`, `prepassMs`, `scanMs`, `validateMs`, `deepMs`, `deadMs`,
+  `pages`) to find the slow stage on a real PF heap.
+- Deep recoil roots are cached per entry/root (`Entry::deepCache`): the first
+  zero walk saves the layer tables it zeroed; later zero passes only re-read
+  the root header and cached 4-number layer tables (`zeroRecoilCached`) and
+  fall back to a full graph walk when a table changed. Deep entries are
+  validated last and their zeroing runs in parallel (<=6 workers, progress
+  90..96%).
+- The rebuild prepass also runs on workers and merges each worker's key map
+  (its time is reported as `prepassMs`; the 0..70% bar span is the page scan).
+  `allPages()` walks all globals with one shared seen set, so shared page
+  chains are read once instead of once per global.
+- `Progress::set()` only raises the value within a pass, so concurrent workers
+  cannot move the bar backwards. Deep caches are re-walked every 64th check.
+- Dead-table rescans share one `TextCache`, and `incremental()` rechecks
+  `ptrToItem` keys with one 16-byte length+prefix read (`keyTextMatches`).
