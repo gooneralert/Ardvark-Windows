@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -524,7 +525,7 @@ bool readTstring(uptr ts, std::string& out) {
 // length and the first bytes of the text. Only a key longer than the head does
 // one more full read to compare the rest. readable reports whether the string
 // header could be read, so a readable miss can be cached too.
-int matchKey(uptr ts, const std::vector<Item>& items, bool& readable) {
+int matchKey(uptr ts, const std::vector<Item>& items, const std::vector<char>* textMask, bool& readable) {
     readable = false;
     if (!plausible(ts))
         return -1;
@@ -543,6 +544,8 @@ int matchKey(uptr ts, const std::vector<Item>& items, bool& readable) {
     const uint8_t* prefix = head + kSkip;
     const size_t inHead = std::min<size_t>(len, kPrefix);
     for (size_t i = 0; i < items.size(); ++i) {
+        if (textMask && i < textMask->size() && !(*textMask)[i])
+            continue;
         const std::string& key = items[i].key;
         if (key.size() != len || std::memcmp(prefix, key.data(), inHead) != 0)
             continue;
@@ -633,7 +636,13 @@ struct SetCache {
     std::vector<uptr> globals;
     std::vector<Entry> entries;
     std::unordered_map<uptr, int> ptrToItem;
-    std::unordered_map<uptr, PageSnap> pages;
+    std::map<uptr, PageSnap> pages;
+    // Table addresses that currently hold at least one hit. A changed heap
+    // block without an entry here needs no hit-vector scan, which keeps the
+    // page sweep cheap when a big heap has only a few matching tables.
+    std::unordered_set<uptr> hitTables;
+    // Last page checked by the budgeted incremental page sweep.
+    uptr sweepNext = 0;
     std::unordered_map<uptr, Watch> watch;
     std::vector<HeadSnap> heads;
     std::vector<uptr> chainHeads;
@@ -689,6 +698,7 @@ struct TextCache {
 struct CacheSink {
     explicit CacheSink(SetCache& cache) : c(cache) {}
     std::unordered_map<uptr, int>& ptr() { return c.ptrToItem; }
+    std::unordered_set<uptr>& tables() { return c.hitTables; }
     std::vector<Hit>& hitsFor(size_t i) { return c.entries[i].hits; }
     SetCache& c;
 };
@@ -696,9 +706,17 @@ struct CacheSink {
 struct ScanSink {
     explicit ScanSink(size_t count) : hits(count) {}
     std::unordered_map<uptr, int>& ptr() { return ptrToItem; }
+    std::unordered_set<uptr>& tables() { return hitTables; }
     std::vector<Hit>& hitsFor(size_t i) { return hits[i]; }
     std::unordered_map<uptr, int> ptrToItem;
+    std::unordered_set<uptr> hitTables;
     std::vector<std::vector<Hit>> hits;
+};
+
+// Sink for the rebuild pre-pass that only records key-string objects.
+struct KeySink {
+    std::unordered_map<uptr, int>& ptr() { return map; }
+    std::unordered_map<uptr, int> map;
 };
 
 std::mutex setLock;
@@ -815,17 +833,50 @@ bool allKeysKnown(const SetCache& c, const std::vector<Item>& items) {
 }
 
 void removeTableHits(SetCache& c, uptr table) {
+    if (!c.hitTables.erase(table))
+        return;
     for (Entry& e : c.entries) {
         auto& hits = e.hits;
         hits.erase(std::remove_if(hits.begin(), hits.end(), [&](const Hit& h) { return h.table == table; }), hits.end());
     }
 }
 
+// Drop hitTables entries that no longer have any cached hit. Hits are removed
+// per table (dead table rescan) or per page (sweep), so refresh the set from
+// the remaining hits for the affected tables only.
+void pruneHitTables(SetCache& c, std::vector<uptr> tables) {
+    std::sort(tables.begin(), tables.end());
+    tables.erase(std::unique(tables.begin(), tables.end()), tables.end());
+    for (uptr table : tables) {
+        if (!table || !c.hitTables.count(table))
+            continue;
+        bool any = false;
+        for (const Entry& e : c.entries) {
+            for (const Hit& h : e.hits) {
+                if (h.table == table) {
+                    any = true;
+                    break;
+                }
+            }
+            if (any)
+                break;
+        }
+        if (!any)
+            c.hitTables.erase(table);
+    }
+}
+
 void removePageHits(SetCache& c, uptr page) {
+    std::vector<uptr> tables;
     for (Entry& e : c.entries) {
         auto& hits = e.hits;
+        for (const Hit& h : hits) {
+            if (h.page == page && h.table)
+                tables.push_back(h.table);
+        }
         hits.erase(std::remove_if(hits.begin(), hits.end(), [&](const Hit& h) { return h.page == page; }), hits.end());
     }
+    pruneHitTables(c, std::move(tables));
     for (auto it = c.watch.begin(); it != c.watch.end();) {
         if (it->second.page == page)
             it = c.watch.erase(it);
@@ -1034,7 +1085,7 @@ bool applyBucket(uptr modifiers, const std::string& name, double target) {
 
 template <class Sink>
 int scanTable(Sink& sink, const std::vector<Item>& items, uptr tableAddr, uptr pageAddr, const uint8_t* block,
-    bool allowText, TextCache* textCache, bool verifyBlock) {
+    bool allowText, const std::vector<char>* textMask, TextCache* textCache, bool verifyBlock) {
     Table t{};
     if (!tableFromBlock(block, t))
         return 0;
@@ -1065,7 +1116,7 @@ int scanTable(Sink& sink, const std::vector<Item>& items, uptr tableAddr, uptr p
             const bool cached = textCache && textCache->find(ks, matched);
             if (!cached) {
                 bool readable = false;
-                matched = matchKey(ks, items, readable);
+                matched = matchKey(ks, items, textMask, readable);
                 if (textCache && readable)
                     textCache->add(ks, matched);
             }
@@ -1094,6 +1145,7 @@ int scanTable(Sink& sink, const std::vector<Item>& items, uptr tableAddr, uptr p
             h.page = pageAddr;
             h.lsz = t.lsz;
             h.fresh = true;
+            sink.tables().insert(tableAddr);
             sink.hitsFor((size_t)ki).push_back(h);
             ++found;
             continue;
@@ -1113,6 +1165,7 @@ int scanTable(Sink& sink, const std::vector<Item>& items, uptr tableAddr, uptr p
                 h.keyStr = ks;
                 h.page = pageAddr;
                 h.lsz = t.lsz;
+                sink.tables().insert(tableAddr);
                 sink.hitsFor((size_t)ki).push_back(h);
                 ++found;
             }
@@ -1126,6 +1179,7 @@ int scanTable(Sink& sink, const std::vector<Item>& items, uptr tableAddr, uptr p
             h.keyStr = ks;
             h.page = pageAddr;
             h.lsz = t.lsz;
+            sink.tables().insert(tableAddr);
             sink.hitsFor((size_t)ki).push_back(h);
             ++found;
         }
@@ -1171,10 +1225,11 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
         return;
 
     const size_t dataOff = Offsets::LuauObject::page_data;
+    const std::vector<Page> all = allPages();
     // Keep only the pages this scan can read, so the workers never touch a
     // page that is too small, too large or holds a different block size.
     std::vector<Page> workPages;
-    for (const Page& pg : allPages()) {
+    for (const Page& pg : all) {
         if (pg.block != 0x30)
             continue;
         if (pg.size <= dataOff || pg.size > 0x400000)
@@ -1183,6 +1238,50 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
         if (count < 1 || count > 0x20000)
             continue;
         workPages.push_back(pg);
+    }
+
+    // Key strings are separate Luau GC objects; a key of n bytes lives in a
+    // block of 0x18 + n + 1 bytes or more. One read pass over the small-block
+    // pages finds every key-string pointer before any table is scanned, so the
+    // table scan itself only needs pointer lookups against a tiny map instead
+    // of a text read / shared cache lock for every node key. Keys longer than
+    // the small-block coverage keep the old text-matching path.
+    std::vector<char> textMask(items.size(), 0);
+    std::unordered_map<uptr, int> preKeys;
+    // 0x30 pages whose prepass read failed; workers retry keys there.
+    std::unordered_set<uptr> missedPrepass;
+    constexpr uint32_t kMaxKeyBlock = 0x40;
+    constexpr size_t kMaxInlineKey = kMaxKeyBlock - Offsets::LuauObject::string_data - 1;
+    bool allowText = false;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].key.size() > kMaxInlineKey) {
+            textMask[i] = 1;
+            allowText = true;
+        }
+    }
+    {
+        KeySink keySink;
+        std::vector<uint8_t> sbuf;
+        for (const Page& pg : all) {
+            if (pg.block < 0x20 || pg.block > kMaxKeyBlock)
+                continue;
+            if (pg.size <= dataOff || pg.size > 0x400000)
+                continue;
+            const size_t count = (pg.size - dataOff) / pg.block;
+            if (count < 1 || count > 0x20000)
+                continue;
+            sbuf.resize(count * pg.block);
+            if (!readBytes(pg.addr + dataOff, sbuf.data(), sbuf.size())) {
+                missedPrepass.insert(pg.addr);
+                continue;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                const uint8_t* b = sbuf.data() + i * pg.block;
+                if (b[Offsets::LuauObject::tt] == ttString)
+                    collectKeyString(keySink, items, pg.addr + dataOff + i * pg.block, b, pg.block);
+            }
+        }
+        preKeys = std::move(keySink.map);
     }
     // The last step is the write phase that follows the page scan, so the bar
     // never shows the end of the scan span before the values are written.
@@ -1202,8 +1301,10 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
     std::atomic<int64_t> donePages{0};
     std::vector<ScanSink> sinks;
     sinks.reserve(workers);
-    for (size_t i = 0; i < workers; ++i)
+    for (size_t i = 0; i < workers; ++i) {
         sinks.emplace_back(items.size());
+        sinks.back().ptrToItem = preKeys;
+    }
     std::vector<std::vector<std::pair<uptr, PageSnap>>> snaps(workers);
     TextCache textCache;
 
@@ -1231,10 +1332,13 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
                     const uptr addr = pg.addr + dataOff + i * pg.block;
                     snap.hashes[i] = blockSig(b);
                     const uint8_t tt = b[Offsets::LuauObject::tt];
-                    if (tt == ttString)
+                    // The prepass mapped the key strings of every page it could
+                    // read; a page whose prepass read failed falls back to the
+                    // per-page string pass here.
+                    if (tt == ttString && missedPrepass.count(pg.addr))
                         collectKeyString(sink, items, addr, b, pg.block);
                     if (tt == ttTable)
-                        scanTable(sink, items, addr, pg.addr, b, true, &textCache, false);
+                        scanTable(sink, items, addr, pg.addr, b, allowText, &textMask, &textCache, false);
                 }
                 if (beforeOk && readHdr(pg.addr, after) && after.block == 0x30 && pageSig(before) == pageSig(after)) {
                     snap.sig = pageSig(after);
@@ -1277,6 +1381,8 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
     for (size_t wi = 0; wi < workers; ++wi) {
         for (const auto& kv : sinks[wi].ptrToItem)
             c.ptrToItem.emplace(kv.first, kv.second);
+        for (uptr t : sinks[wi].hitTables)
+            c.hitTables.insert(t);
         for (size_t i = 0; i < c.entries.size() && i < items.size(); ++i) {
             auto& from = sinks[wi].hits[i];
             auto& to = c.entries[i].hits;
@@ -1347,6 +1453,16 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
         entry.active = !off;
         auto& hits = entry.hits;
         const size_t hitCount = hits.size();
+        if (off) {
+            // Parked mod: keep the cached hits untouched. They are validated
+            // when the mod is switched on, and the page sweep drops them when
+            // their table changes, so off mods cost no memory reads per pass.
+            valid += static_cast<int>(hitCount);
+            seenHits += static_cast<int64_t>(hitCount);
+            if (progress)
+                progress->set(std::min(seenHits, totalHits), totalHits, kScanHi, kHitsHi);
+            continue;
+        }
         size_t keep = 0;
         for (size_t k = 0; k < hitCount; ++k) {
             if (progress && (k & 511) == 511)
@@ -1458,10 +1574,11 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
             continue;
         removeTableHits(c, table);
         CacheSink sink{c};
-        const size_t found = scanTable(sink, items, table, 0, b, c.needText, nullptr, true);
+        const size_t found = scanTable(sink, items, table, 0, b, c.needText, nullptr, nullptr, true);
         if (!found)
             addWatch(c, table, 0, b, nowMs);
     }
+    pruneHitTables(c, std::move(deadTables));
     if (progress)
         progress->set(1, 1, kHitsHi, kWriteHi);
     return valid;
@@ -1470,6 +1587,11 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
 int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
     if (c.globals.empty())
         return -1;
+    // Validate and write the hits of the last pass first. A mod toggled in the
+    // panel is then applied in a few milliseconds instead of waiting for the
+    // globals() walk and the page sweep/rescans below to finish.
+    const int hits = validateAndWrite(c, items, nowMs);
+
     std::vector<uptr> current = globals();
     if (current.empty())
         return -1;
@@ -1483,8 +1605,9 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
         c.globals = std::move(current);
         c.needText = true;
     }
+
     const auto nowTp = std::chrono::steady_clock::now();
-    if (nowTp - c.lastBfs >= std::chrono::milliseconds(1000)) {
+    if (nowTp - c.lastBfs >= std::chrono::milliseconds(2000)) {
         c.lastBfs = nowTp;
         const std::vector<Page> list = allPages();
         for (const Page& pg : list) {
@@ -1505,7 +1628,7 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
         else
             ++it;
     }
-    if (nowTp - c.lastText >= std::chrono::milliseconds(3000)) {
+    if (nowTp - c.lastText >= std::chrono::milliseconds(15000)) {
         c.lastText = nowTp;
         c.needText = true;
     }
@@ -1597,69 +1720,82 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
     }
 
     const size_t dataOff = Offsets::LuauObject::page_data;
+    // One incremental pass must stay short: a mod toggle is applied at the
+    // start of the next pass, so a whole-heap sweep in one call made toggles
+    // wait for all changed pages and tables. The sweep now takes a time
+    // slice, keeps its page cursor, and continues on the next pass.
+    const auto sweepStart = std::chrono::steady_clock::now();
+    constexpr auto kSweepBudget = std::chrono::milliseconds(6);
+    TextCache sweepText;
     std::vector<uint8_t> buf;
-    for (auto it = c.pages.begin(); it != c.pages.end();) {
+    bool foundNew = false;
+    size_t budget = c.pages.size();
+    auto it = c.pages.upper_bound(c.sweepNext);
+    while (budget-- > 0) {
+        if (it == c.pages.end()) {
+            it = c.pages.begin();
+            if (it == c.pages.end())
+                break;
+        }
         const uptr p = it->first;
         PageSnap& snap = it->second;
+        c.sweepNext = p;
+        bool keep = true;
         PageHdr h{};
         if (!readHdr(p, h) || h.block != 0x30) {
+            keep = false;
+        } else {
+            const uint64_t sig = pageSig(h);
+            if (!(snap.hasData && snap.sig == sig && snap.size == h.size) && h.size > dataOff) {
+                const size_t count = (h.size - dataOff) / h.block;
+                if (count >= 1 && count <= 0x20000) {
+                    buf.resize(count * h.block);
+                    if (readBytes(p + dataOff, buf.data(), buf.size())) {
+                        PageHdr h2{};
+                        if (readHdr(p, h2) && h2.block == 0x30 && pageSig(h2) == sig) {
+                            if (!snap.hasData || snap.hashes.size() != count) {
+                                if (snap.hasData)
+                                    removePageHits(c, p);
+                                snap.hashes.assign(count, 0);
+                            }
+                            snap.addr = p;
+                            snap.size = h2.size;
+                            snap.sig = sig;
+                            snap.hasData = true;
+                            for (size_t i = 0; i < count; ++i) {
+                                const uint8_t* b = buf.data() + i * h2.block;
+                                const uptr addr = p + dataOff + i * h2.block;
+                                const uint64_t bs = blockSig(b);
+                                if (snap.hashes[i] == bs)
+                                    continue;
+                                snap.hashes[i] = bs;
+                                if (b[Offsets::LuauObject::tt] != ttTable) {
+                                    removeTableHits(c, addr);
+                                    c.watch.erase(addr);
+                                    continue;
+                                }
+                                removeTableHits(c, addr);
+                                c.watch.erase(addr);
+                                CacheSink sink{c};
+                                const size_t found = scanTable(sink, items, addr, p, b, c.needText, nullptr, &sweepText, true);
+                                if (found)
+                                    foundNew = true;
+                                else
+                                    addWatch(c, addr, p, b, nowMs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (keep)
+            ++it;
+        else {
             removePageHits(c, p);
             it = c.pages.erase(it);
-            continue;
         }
-        const uint64_t sig = pageSig(h);
-        if (snap.hasData && snap.sig == sig && snap.size == h.size) {
-            ++it;
-            continue;
-        }
-        if (h.size <= dataOff) {
-            ++it;
-            continue;
-        }
-        const size_t count = (h.size - dataOff) / h.block;
-        if (count < 1 || count > 0x20000) {
-            ++it;
-            continue;
-        }
-        buf.resize(count * h.block);
-        if (!readBytes(p + dataOff, buf.data(), buf.size())) {
-            ++it;
-            continue;
-        }
-        PageHdr h2{};
-        if (!readHdr(p, h2) || h2.block != 0x30 || pageSig(h2) != sig) {
-            ++it;
-            continue;
-        }
-        if (!snap.hasData || snap.hashes.size() != count) {
-            if (snap.hasData)
-                removePageHits(c, p);
-            snap.hashes.assign(count, 0);
-        }
-        snap.addr = p;
-        snap.size = h2.size;
-        snap.sig = sig;
-        snap.hasData = true;
-        for (size_t i = 0; i < count; ++i) {
-            const uint8_t* b = buf.data() + i * h2.block;
-            const uptr addr = p + dataOff + i * h2.block;
-            const uint64_t bs = blockSig(b);
-            if (snap.hashes[i] == bs)
-                continue;
-            snap.hashes[i] = bs;
-            if (b[Offsets::LuauObject::tt] != ttTable) {
-                removeTableHits(c, addr);
-                c.watch.erase(addr);
-                continue;
-            }
-            removeTableHits(c, addr);
-            c.watch.erase(addr);
-            CacheSink sink{c};
-            const size_t found = scanTable(sink, items, addr, p, b, c.needText, nullptr, true);
-            if (!found)
-                addWatch(c, addr, p, b, nowMs);
-        }
-        ++it;
+        if (std::chrono::steady_clock::now() - sweepStart >= kSweepBudget)
+            break;
     }
 
     for (auto it = c.watch.begin(); it != c.watch.end();) {
@@ -1698,17 +1834,18 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
         w.expires = nowMs + 1200;
         removeTableHits(c, w.table);
         CacheSink sink{c};
-        const size_t found = scanTable(sink, items, w.table, w.page, b, true, nullptr, true);
+        const size_t found = scanTable(sink, items, w.table, w.page, b, true, nullptr, &sweepText, true);
         if (found) {
+            foundNew = true;
             it = c.watch.erase(it);
             continue;
         }
         ++it;
     }
 
-    const int hits = validateAndWrite(c, items, nowMs);
+    const int result = foundNew ? validateAndWrite(c, items, nowMs) : hits;
     c.needText = !allKeysKnown(c, items);
-    return hits;
+    return result;
 }
 
 } // namespace

@@ -491,3 +491,45 @@ are matched. `Progress` stores the time of its last update (`stamp`,
 not applying after `Progress::kStallMs` (10 s) without any progress, so a
 pass that stops updating can never leave the bar stuck at 99%; /pfmods/state
 carries a `stalled` flag for that state so a report needs no logs.
+
+Aimbot smoothness (mac aac1287 port): `aimbot.sensitivity` (0.05..40) is gone;
+`aimbot.smoothness` (0.05..2, default 1) controls how fast the aim step closes:
+`aimstep::gain(smoothness, last, ...)` uses `rate = 12 / (s * (1 + s))` and
+`1 - exp(-rate * elapsed)`. Old configs migrate on read
+(`pow(sensitivity, -0.25)` rounded to 0.01, invalid -> 1.0) in
+`config.cpp::migrateAimbot()` (parse, State::load) and in the frontend
+`ensure_external_configs` (`src-tauri/src/lib.rs`); PATCH validates 0.05..2.
+Windows mouse aim in `other/input.cpp` is rewritten like the mac one: one
+mouse step in flight at a time (`awaiting` + projection check or 60 ms
+timeout), one scale `k = 0.0030` learned on yaw (`q = appliedYaw /
+expectedYaw`, factor `0.3 + 0.7 * clamp(q, 0.3, 3)`), which targets the
+overshoot/"aimbot messing up" bug. Windows has no raw-mouse tap, so `hwX/hwY`
+stay 0 (clean calibration always). The camera aim path only calls the new
+`gain(smoothness, last)`. No live aimbot test was possible here (Fisch was
+loaded, not Phantom Forces).
+
+Phantom Forces incremental passes (Windows-only): live Fisch bench (6 workers,
+all mod targets parked NaN -> no writes; `progressefficiency` matched 3 live
+hits through the rebuild prepass) shows rebuild 246-269 ms (was 318-390 ms)
+and incremental 5.4 ms average / 6.9 ms worst of 30 (6 ms sweep budget).
+Changes in setgc.cpp:
+- `Cache::pages` is a `std::map`; `hitTables` (set of tables with hits) is
+  filled by ScanSink/CacheSink/scanTable and merged on rebuild, so
+  `removeTableHits()` returns at once for tables with no hits (previously it
+  walked every hit for each changed/watch table). `pruneHitTables()` drops
+  tables with no hits left after page sweeps and dead-table rescans.
+- Rebuild prepass: a read pass over 0x20..0x40 block pages finds key strings
+  (`collectKeyString` -> KeySink) before the workers start and prefills each
+  worker's `ptrToItem`, so the hot `matchKey` loop no longer does an RPM per
+  key node. Keys longer than `kMaxInlineKey` (39 chars) still compare text
+  (`textMask`); a 0x30 page whose prepass read failed is retried per page in
+  the worker.
+- `incremental()` runs `validateAndWrite()` first, before the `globals()`
+  walk and the page sweep, so a mod toggle applies in a few ms. Page sweep
+  has a 6 ms budget and a `sweepNext` cursor (continues next pass instead of
+  restarting at page 0; `lastBfs` 2 s, forced `needText` 15 s instead of
+  3 s). One `sweepText` TextCache is used for sweep and watch scans.
+- Parked (off) hits in `validateAndWrite` are accepted without reading them
+  (`valid += hitCount`), so off mods cost no RPM per hit.
+- A config without an `aimbot` section keeps smoothness 1.0 instead of
+  clamp(0) = 0.05 (number() returns 0 for a missing key).

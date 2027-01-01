@@ -264,8 +264,9 @@ void Data::read() {
     aimbot.wallcheck = boolean("aimbot", "wallcheck");
     aimbot.forcefieldcheck = boolean("aimbot", "forcefieldcheck");
     aimbot.humanoids = boolean("aimbot", "humanoids");
-    float sensitivity = number("aimbot", "sensitivity");
-    aimbot.sensitivity = sensitivity > 0.0f ? std::clamp(sensitivity, 0.05f, 40.0f) : 1.0f;
+    const float smoothness = number("aimbot", "smoothness");
+    // A config without an aimbot section gets number() == 0; keep the default.
+    aimbot.smoothness = smoothness > 0.0f ? std::clamp(smoothness, 0.05f, 2.0f) : 1.0f;
 
     fovcircle.enabled = boolean("fovcircle", "enabled");
     fovcircle.fill = boolean("fovcircle", "fill");
@@ -549,6 +550,39 @@ static void migrateColor(json::Value& chams) {
     chams.erase("color_index");
 }
 
+// The aim speed multiplier became aim smoothness (0.05 = least smoothing,
+// 2 = smoothest). Old configs keep their feel through sensitivity^-0.25,
+// clamped to the new range and rounded to two decimals.
+static void migrateAimbot(json::Value& aimbot) {
+    json::Value* legacy = aimbot.find("sensitivity");
+    if (legacy) {
+        double sensitivity = 1.0;
+        if (legacy->isNumber()) {
+            sensitivity = legacy->asDouble();
+            if (!std::isfinite(sensitivity) || sensitivity <= 0.0)
+                sensitivity = 1.0;
+        }
+        double mapped = std::pow(sensitivity, -0.25);
+        if (!std::isfinite(mapped))
+            mapped = 1.0;
+        mapped = std::round(std::clamp(mapped, 0.05, 2.0) * 100.0) / 100.0;
+        if (!aimbot.contains("smoothness"))
+            aimbot["smoothness"] = json::Value(mapped);
+        aimbot.erase("sensitivity");
+    }
+    const json::Value* current = aimbot.find("smoothness");
+    const bool valid = current && current->isNumber() && std::isfinite(current->asDouble());
+    if (!valid) {
+        aimbot["smoothness"] = json::Value(1.0);
+    } else {
+        const double n = current->asDouble();
+        const double clamped = std::clamp(n, 0.05, 2.0);
+        if (clamped != n)
+            aimbot["smoothness"] = json::Value(clamped);
+    }
+    aimbot.erase("silent_fov");
+}
+
 std::vector<std::pair<std::string, std::vector<int>>> Data::toggles() const {
     std::vector<std::pair<std::string, std::vector<int>>> out;
     const auto& root = rootOf(*this);
@@ -602,9 +636,7 @@ Data parse(const std::string& text) {
     }
 
     if (json::Value* aimbot = root.find("aimbot"); aimbot && aimbot->isObject()) {
-        if (!aimbot->contains("sensitivity"))
-            (*aimbot)["sensitivity"] = json::Value(1.0);
-        aimbot->erase("silent_fov");
+        migrateAimbot(*aimbot);
     }
 
     if (json::Value* radar = root.find("radar"); radar && radar->isObject()) {
@@ -694,10 +726,10 @@ bool updateSettings(Data& data, const std::string& group, const std::string& jso
         } else if (bindable(group, key)) {
             std::vector<int> codes;
             valid = !after.isBool() && parse(after, codes, key == "trigger");
-        } else if (group == "aimbot" && key == "sensitivity") {
+        } else if (group == "aimbot" && key == "smoothness") {
             valid = after.isNumber();
             double n = valid ? after.asDouble() : 0;
-            valid = valid && std::isfinite(n) && n >= 0.05 && n <= 40.0;
+            valid = valid && std::isfinite(n) && n >= 0.05 && n <= 2.0;
             after = json::Value(n);
         } else if (before.isBool()) {
             valid = after.isBool();
@@ -877,9 +909,7 @@ bool State::load(const std::string& json) {
 
     if (const json::Value* aimbot = root.find("aimbot"); aimbot && aimbot->isObject()) {
         json::Value copy = *aimbot;
-        if (!copy.contains("sensitivity"))
-            copy["sensitivity"] = json::Value(1.0);
-        copy.erase("silent_fov");
+        migrateAimbot(copy);
         normalized["aimbot"] = std::move(copy);
     }
 
