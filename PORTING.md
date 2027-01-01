@@ -478,9 +478,12 @@ from an atomic page counter. Windows still has no mac `requireAll`/`matchOnly`
 Phantom Forces loading bar (Windows-only fix after the v1.0.10 test, where the
 bar sat at 99%): a rebuild scan now fills 0..70% of the bar, then
 `validateAndWrite()` fills 70..99% from the hits it checks and the dead tables
-it rescans, and `finish()` sets 100%. Fresh recoil roots are zeroed within a
-20 ms slice per pass (`kFreshZeroSlice`), so a big recoil set is spread over a
-few passes instead of stalling one pass and its bar. `incremental()` follows
+it rescans, and `finish()` sets 100%. Fresh recoil roots are zeroed in the same pass (like
+the mac build). A 20 ms per-pass slice in v1.0.11 spread the recoil apply over
+many passes, so recoil took effect one table after another long after the bar
+had reached 100%; v1.0.12 removes it. `allKeysKnown()` ignores parked (off)
+items, so an off mod whose key is absent from the heap does not keep text
+matching on every pass. `incremental()` follows
 Actor VM additions/removals in `globals()` instead of forcing a full rebuild
 (and restarting the bar) on every VM change, setting `needText` so new pages
 are matched. `Progress` stores the time of its last update (`stamp`,

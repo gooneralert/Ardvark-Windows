@@ -805,8 +805,10 @@ bool allKeysKnown(const SetCache& c, const std::vector<Item>& items) {
         if (kv.second >= 0 && (size_t)kv.second < items.size())
             seen[(size_t)kv.second] = 1;
     }
-    for (char v : seen) {
-        if (!v)
+    for (size_t i = 0; i < items.size(); ++i) {
+        // Parked (off) items write nothing and their key may not exist in the
+        // heap yet, so they must not keep text matching on forever.
+        if (!seen[i] && !parked(items[i]))
             return false;
     }
     return true;
@@ -1337,15 +1339,6 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
     constexpr uint64_t kDeepRefresh = 8;
     uint64_t deepSeen = 0;
     int wrote = 0;
-    // Fresh deep roots are zeroed within a small time slice per pass. A big
-    // recoil set (first scan of a place, or recoil switched back on) is then
-    // spread over a few passes instead of stalling one pass and its bar. The
-    // slice measures zeroRecoil() time only, starting at the first root, so
-    // hit validation before it does not eat the budget.
-    constexpr auto kFreshZeroSlice = std::chrono::milliseconds(20);
-    bool zeroStarted = false;
-    std::chrono::steady_clock::time_point zeroStart{};
-    int freshZeroed = 0;
     for (size_t i = 0; i < c.entries.size() && i < items.size(); ++i) {
         const Item& it = items[i];
         Entry& entry = c.entries[i];
@@ -1422,26 +1415,16 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
                 ++c.valueOkLast;
                 ++valid;
             } else if (it.deep) {
+                // Fresh roots zero in the same pass, like mac.
                 const bool pending = h.fresh || activated;
-                bool zero = false;
-                if (pending) {
-                    if (!zeroStarted) {
-                        zeroStart = std::chrono::steady_clock::now();
-                        zeroStarted = true;
-                    }
-                    if (freshZeroed == 0 || std::chrono::steady_clock::now() - zeroStart < kFreshZeroSlice) {
-                        zero = true;
-                        ++freshZeroed;
-                        h.fresh = false;
-                    } else {
-                        // Keep it fresh so the next pass zeroes it.
-                        h.fresh = true;
-                    }
-                } else if (((deepSeen + c.deepPass) % kDeepRefresh) == 0) {
-                    zero = true;
-                }
-                if (zero)
+                const bool zero = pending || ((deepSeen + c.deepPass) % kDeepRefresh) == 0;
+                if (zero) {
+                    h.fresh = false;
                     c.deepZeroedLast += (uint64_t)zeroRecoil(u64(node));
+                    // Keep the bar moving while a big recoil set is zeroed.
+                    if (progress)
+                        progress->set(seenHits + (int64_t)k + 1, totalHits, kScanHi, kHitsHi);
+                }
                 ++deepSeen;
                 ++valid;
             } else {
