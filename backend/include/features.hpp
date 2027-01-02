@@ -598,8 +598,17 @@ struct CacheStats {
     double deepMs = 0;        // deep recoil zeroing inside the last validate pass
     double deadMs = 0;        // dead-table rescans inside the last validate pass
     int pages = 0;            // table pages scanned in the last rebuild
+    int writeCalls = 0;       // memory::write calls in the last validate pass
+    int writeFast = 0;        // ... that used NtWriteVirtualMemory
+    int writeFallbacks = 0;   // ... that needed a VirtualProtectEx window
+    int writeCallsTotal = 0;  // memory::write calls since the cache was built
+    int writeFastTotal = 0;   // ... that used NtWriteVirtualMemory
+    int writeFallbacksTotal = 0; // ... that needed a VirtualProtectEx window
+    int globals = 0;          // Luau globals (VMs) found for the cache
 };
-CacheStats stats(const std::vector<Item>& items);
+// When counts is given, it receives the hit counts from the same snapshot as
+// the returned stats.
+CacheStats stats(const std::vector<Item>& items, std::vector<int>* counts = nullptr);
 
 // Replace one numeric constant in every Luau function prototype whose
 // constant table contains pattern in order. Pattern[replaceIndex] must be a

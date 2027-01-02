@@ -179,8 +179,8 @@ int run(bool) {
 std::string state() {
     std::vector<luagc::Item> items;
     buildItems(config::current().pfmods, items);
-    const std::vector<int> counts = luagc::hitCounts(items);
-    const luagc::CacheStats st = luagc::stats(items);
+    std::vector<int> counts;
+    const luagc::CacheStats st = luagc::stats(items, &counts);
     const bool unlockEnabled = config::current().unlockkills.enabled;
     const unlockkills::Status unlock = unlockkills::status();
     // A pass that stops updating its progress (a read that never returns, or a
@@ -214,6 +214,13 @@ std::string state() {
         ",\"validateMs\":" + std::to_string(st.validateMs) +
         ",\"deepMs\":" + std::to_string(st.deepMs) +
         ",\"deadMs\":" + std::to_string(st.deadMs) +
+        ",\"writeCalls\":" + std::to_string(st.writeCalls) +
+        ",\"writeFast\":" + std::to_string(st.writeFast) +
+        ",\"writeFallbacks\":" + std::to_string(st.writeFallbacks) +
+        ",\"writeCallsTotal\":" + std::to_string(st.writeCallsTotal) +
+        ",\"writeFastTotal\":" + std::to_string(st.writeFastTotal) +
+        ",\"writeFallbacksTotal\":" + std::to_string(st.writeFallbacksTotal) +
+        ",\"globals\":" + std::to_string(st.globals) +
         ",\"pages\":" + std::to_string(st.pages) + "}" +
         ",\"unlock\":{\"enabled\":" + (unlockEnabled ? "true" : "false") +
         ",\"applying\":" + (unlockApplying ? "true" : "false") +

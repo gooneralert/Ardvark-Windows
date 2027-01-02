@@ -46,6 +46,14 @@ bool read(uptr addr, void* out, size_t size);
 bool read(HANDLE process, uptr addr, void* out, size_t size);
 bool write(uptr addr, const void* in, size_t size);
 bool write(HANDLE process, uptr addr, const void* in, size_t size);
+
+// Counters of memory::write() paths, for /pfmods/state diagnostics.
+struct WriteStats {
+    uint64_t calls = 0;
+    uint64_t fast = 0;
+    uint64_t fallbacks = 0;
+};
+WriteStats writeStats();
 // Temporarily makes the pages writable, writes, then restores the protection.
 bool writeProtected(HANDLE process, uptr addr, const void* in, size_t size);
 bool protect(HANDLE process, uptr addr, size_t size, DWORD protection, DWORD* old = nullptr);

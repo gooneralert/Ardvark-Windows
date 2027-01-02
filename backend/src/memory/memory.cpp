@@ -1,5 +1,6 @@
 #include "dm.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <tlhelp32.h>
@@ -78,9 +79,53 @@ bool read(uptr addr, void* out, size_t size) {
     return read(processHandle(), addr, out, size);
 }
 
+using NtWriteVirtualMemoryFn = LONG (NTAPI *)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+
+static NtWriteVirtualMemoryFn ntWriteFn() {
+    static const NtWriteVirtualMemoryFn fn = []() -> NtWriteVirtualMemoryFn {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (!ntdll)
+            return nullptr;
+        return reinterpret_cast<NtWriteVirtualMemoryFn>(GetProcAddress(ntdll, "NtWriteVirtualMemory"));
+    }();
+    return fn;
+}
+
+static std::atomic<uint64_t> writeCalls{0};
+static std::atomic<uint64_t> writeFast{0};
+static std::atomic<uint64_t> writeFallbacks{0};
+
+// WriteProcessMemory takes ~0.4 ms per 8-byte store when the target page is a
+// Roblox Luau heap page (allocated and module pages take a few microseconds).
+// NtWriteVirtualMemory on the same slot takes ~1 us, so use it first and keep
+// WriteProcessMemory plus the VirtualProtectEx window as the fallback for
+// protected pages.
+static bool ntWrite(HANDLE target, uptr addr, const void* in, size_t size) {
+    NtWriteVirtualMemoryFn fn = ntWriteFn();
+    if (!fn)
+        return false;
+    SIZE_T put = 0;
+    LONG status = fn(target, reinterpret_cast<PVOID>(addr), const_cast<void*>(in), size, &put);
+    return status >= 0 && put == size;
+}
+
+WriteStats writeStats() {
+    WriteStats out;
+    out.calls = writeCalls.load(std::memory_order_relaxed);
+    out.fast = writeFast.load(std::memory_order_relaxed);
+    out.fallbacks = writeFallbacks.load(std::memory_order_relaxed);
+    return out;
+}
+
 bool write(HANDLE target, uptr addr, const void* in, size_t size) {
     if (!valid(addr) || !in || !size || !target)
         return false;
+
+    writeCalls.fetch_add(1, std::memory_order_relaxed);
+    if (ntWrite(target, addr, in, size)) {
+        writeFast.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
 
     SIZE_T put = 0;
     if (WriteProcessMemory(target, reinterpret_cast<void*>(addr), in, size, &put) && put == size)
@@ -96,8 +141,12 @@ bool write(HANDLE target, uptr addr, const void* in, size_t size) {
     if (!VirtualProtectEx(target, reinterpret_cast<void*>(addr), size, PAGE_READWRITE, &old))
         return false;
 
-    put = 0;
-    bool ok = WriteProcessMemory(target, reinterpret_cast<void*>(addr), in, size, &put) && put == size;
+    writeFallbacks.fetch_add(1, std::memory_order_relaxed);
+    bool ok = ntWrite(target, addr, in, size);
+    if (!ok) {
+        put = 0;
+        ok = WriteProcessMemory(target, reinterpret_cast<void*>(addr), in, size, &put) && put == size;
+    }
     DWORD restored = 0;
     VirtualProtectEx(target, reinterpret_cast<void*>(addr), size, old, &restored);
     return ok;

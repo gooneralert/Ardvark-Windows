@@ -62,6 +62,15 @@ bool writeBytes(uptr addr, const void* in, size_t size) {
     return memory::write(addr, in, size);
 }
 
+memory::Target workerTarget(HANDLE handle, pid_t pid, uptr base) {
+    memory::Target target{};
+    target.handle = handle;
+    target.pid = pid;
+    target.base = base;
+    target.arch = CPU_TYPE_X86_64;
+    return target;
+}
+
 uptr u64(const uint8_t* b) {
     uptr v = 0;
     std::memcpy(&v, b, 8);
@@ -71,17 +80,22 @@ uptr u64(const uint8_t* b) {
 // Main image range (base .. base + SizeOfImage), used to reject the
 // dummynode sentinel and other in-module pointers as table node arrays.
 uptr moduleEnd() {
-    static std::mutex lock;
-    static uptr cachedBase = 0;
-    static uptr cachedEnd = 0;
-
     uptr base = memory::base();
     if (!plausible(base))
         return 0;
 
-    std::lock_guard hold(lock);
-    if (cachedBase == base && cachedEnd > base)
-        return cachedEnd;
+    // parseTable() calls this for every table block on every scan worker; a
+    // shared mutex here serialized the whole parallel scan. Cache the range
+    // per thread and process instead.
+    struct Range {
+        pid_t pid = 0;
+        uptr base = 0;
+        uptr end = 0;
+    };
+    thread_local Range cached;
+    const pid_t pid = memory::processId();
+    if (cached.pid == pid && cached.base == base && cached.end > base)
+        return cached.end;
 
     // PE header: e_lfanew -> SizeOfImage and the section table.
     uint32_t pe = 0;
@@ -111,8 +125,9 @@ uptr moduleEnd() {
     if (end <= base)
         return 0;
 
-    cachedBase = base;
-    cachedEnd = end;
+    cached.pid = pid;
+    cached.base = base;
+    cached.end = end;
     return end;
 }
 
@@ -128,9 +143,20 @@ bool vmOk(uptr cand, uptr& global) {
     if (!plausible(cand))
         return false;
 
-    uint8_t tt = 0;
-    if (!read(cand + Offsets::LuauObject::tt, tt) || tt != ttThread)
-        return false;
+    // One read covers the GC tag and every candidate Global slot, instead of
+    // one read for the tag plus two per candidate slot. Fall back to small
+    // reads when the bulk window is not readable (a candidate near a page
+    // end or a smaller object).
+    uint8_t block[0x98];
+    const bool bulk = readBytes(cand, block, sizeof(block));
+    if (bulk) {
+        if (block[Offsets::LuauObject::tt] != ttThread)
+            return false;
+    } else {
+        uint8_t tt = 0;
+        if (!read(cand + Offsets::LuauObject::tt, tt) || tt != ttThread)
+            return false;
+    }
 
     const uptr offsets[] = {
         0x8, 0x18, 0x20, 0x28, 0x30, Offsets::LuaState::Global,
@@ -138,7 +164,12 @@ bool vmOk(uptr cand, uptr& global) {
     };
     for (uptr off : offsets) {
         uptr g = 0, main = 0;
-        if (!read(cand + off, g) || !plausible(g))
+        if (bulk) {
+            std::memcpy(&g, block + off, 8);
+        } else if (!read(cand + off, g)) {
+            continue;
+        }
+        if (!plausible(g))
             continue;
         if (read(g + Offsets::LuauGlobal::mainthread, main) && main == cand) {
             global = g;
@@ -188,14 +219,24 @@ void addGlobal(uptr cand, std::vector<uptr>& globals) {
 }
 
 void scanWrapper(uptr base, uptr span, std::vector<uptr>& globals) {
-    if (!plausible(base))
+    if (!plausible(base) || !span)
         return;
-    for (uptr off = 0; off < span; off += 8) {
-        uint64_t enc = 0;
-        if (!read(base + off, enc) || !enc)
-            continue;
-        addGlobal((uptr)enc, globals);
-        addGlobal((uptr)((uint32_t)enc ^ (uint32_t)(enc >> 32)), globals);
+    uint8_t buf[0x100];
+    for (uptr off = 0; off < span; off += sizeof(buf)) {
+        const size_t n = (size_t)std::min<uptr>(sizeof(buf), span - off);
+        const bool whole = readBytes(base + off, buf, n);
+        for (size_t i = 0; i + 8 <= n; i += 8) {
+            uint64_t enc = 0;
+            if (whole) {
+                std::memcpy(&enc, buf + i, 8);
+            } else if (!read(base + off + i, enc) || !enc) {
+                continue;
+            }
+            if (!enc)
+                continue;
+            addGlobal((uptr)enc, globals);
+            addGlobal((uptr)((uint32_t)enc ^ (uint32_t)(enc >> 32)), globals);
+        }
     }
 }
 
@@ -223,6 +264,7 @@ void scanActorVms(uptr sc, std::vector<uptr>& globals) {
 
     std::unordered_set<uptr> seenVm;
     int scanned = 0;
+    uint8_t vbuf[0x200];
     for (size_t off = 0; off + 24 <= block.size(); off += 8) {
         const uptr b = q(off), e = q(off + 8), c = q(off + 16);
         if (!plausible(b) || !plausible(e) || e <= b || e - b > 0x400 || ((e - b) % 8))
@@ -235,9 +277,21 @@ void scanActorVms(uptr sc, std::vector<uptr>& globals) {
                 continue;
             if (++scanned > 512)
                 return;
+            if (!readBytes(vm, vbuf, sizeof(vbuf))) {
+                bool any = false;
+                for (size_t co = 0; co < sizeof(vbuf); co += 0x40) {
+                    if (readBytes(vm + co, vbuf + co, 0x40))
+                        any = true;
+                    else
+                        std::memset(vbuf + co, 0, 0x40);
+                }
+                if (!any)
+                    continue;
+            }
             for (uptr voff = 0; voff < 0x200; voff += 8) {
                 uint64_t enc = 0;
-                if (!read(vm + voff, enc) || !enc)
+                std::memcpy(&enc, vbuf + voff, 8);
+                if (!enc)
                     continue;
                 const uptr cands[] = {
                     decodeState(vm + voff, enc),
@@ -278,26 +332,35 @@ void pushVm(uptr kid, std::vector<uptr>& globals) {
 
     std::unordered_set<uptr> visited;
     std::vector<uptr> todo;
-    for (uptr off = 0; off < 0x2000; off += 8) {
-        uint64_t enc = 0;
-        if (!read(kid + off, enc) || !enc)
+    // ScriptContext can end before 0x2000 bytes, so read it in 0x100 chunks
+    // and skip chunks that are not readable instead of failing the whole scan.
+    for (uptr chunkOff = 0; chunkOff < 0x2000; chunkOff += 0x100) {
+        uint8_t chunk[0x100];
+        if (!readBytes(kid + chunkOff, chunk, sizeof(chunk)))
             continue;
-        const uptr cands[] = {
-            decodeState(kid + off, enc),
-            (uptr)enc,
-            (uptr)((uint32_t)enc ^ (uint32_t)(enc >> 32))
-        };
-        for (uptr cand : cands) {
-            if (!plausible(cand))
+        for (size_t i = 0; i + 8 <= sizeof(chunk); i += 8) {
+            const uptr off = chunkOff + (uptr)i;
+            uint64_t enc = 0;
+            std::memcpy(&enc, chunk + i, 8);
+            if (!enc)
                 continue;
-            uptr global = 0;
-            if (vmOk(cand, global)) {
-                if (std::find(globals.begin(), globals.end(), global) == globals.end())
-                    globals.push_back(global);
-                continue;
+            const uptr cands[] = {
+                decodeState(kid + off, enc),
+                (uptr)enc,
+                (uptr)((uint32_t)enc ^ (uint32_t)(enc >> 32))
+            };
+            for (uptr cand : cands) {
+                if (!plausible(cand))
+                    continue;
+                uptr global = 0;
+                if (vmOk(cand, global)) {
+                    if (std::find(globals.begin(), globals.end(), global) == globals.end())
+                        globals.push_back(global);
+                    continue;
+                }
+                if (todo.size() < 256 && visited.insert(cand).second)
+                    todo.push_back(cand);
             }
-            if (todo.size() < 256 && visited.insert(cand).second)
-                todo.push_back(cand);
         }
     }
 
@@ -305,9 +368,16 @@ void pushVm(uptr kid, std::vector<uptr>& globals) {
         uptr member = todo[i];
         scanWrapper(member, 0x100, globals);
         std::vector<uptr> nested;
+        uint8_t mbuf[0x100];
+        const bool memberWhole = readBytes(member, mbuf, sizeof(mbuf));
         for (uptr off = 0; off < 0x100 && nested.size() < 32; off += 8) {
             uint64_t enc = 0;
-            if (!read(member + off, enc) || !enc)
+            if (memberWhole) {
+                std::memcpy(&enc, mbuf + off, 8);
+            } else if (!read(member + off, enc) || !enc) {
+                continue;
+            }
+            if (!enc)
                 continue;
             uptr cand = (uptr)enc;
             if (cand != member && plausible(cand))
@@ -425,58 +495,6 @@ bool readPage(uptr addr, Page& page, uptr (&links)[4]) {
     return true;
 }
 
-std::vector<Page> pages(uptr global) {
-    std::vector<Page> out;
-    std::unordered_set<uptr> seen;
-    std::vector<uptr> todo;
-    auto consider = [&](uptr addr) {
-        if (plausible(addr))
-            todo.push_back(addr);
-    };
-
-    uptr head[0x300 / 8]{};
-    if (readBytes(global, head, sizeof(head))) {
-        for (uptr p : head)
-            consider(p);
-    }
-
-    auto walkRoot = [&](uptr root) {
-        uptr p = 0;
-        if (!read(global + root, p))
-            return;
-        std::unordered_set<uptr> hops;
-        for (int i = 0; i < 20000 && plausible(p); ++i) {
-            if (!hops.insert(p).second)
-                break;
-            consider(p);
-            uptr next = 0;
-            if (!read(p + Offsets::LuauGlobal::page_next_all, next) || next == p)
-                break;
-            p = next;
-        }
-    };
-
-    walkRoot(Offsets::LuauGlobal::gcopages);
-    walkRoot(Offsets::LuauGlobal::gcopages_large);
-    for (uptr i = 0; i < (uptr)Offsets::LuauGlobal::gcopages_domain_count; ++i)
-        walkRoot(Offsets::LuauGlobal::gcopages_domains + i * Offsets::LuauGlobal::gcopages_domain_stride);
-
-    while (!todo.empty()) {
-        uptr addr = todo.back();
-        todo.pop_back();
-        Page page{};
-        uptr links[4]{};
-        if (!seen.insert(addr).second || !readPage(addr, page, links))
-            continue;
-        out.push_back(page);
-        for (uptr link : links) {
-            if (link)
-                consider(link);
-        }
-    }
-    return out;
-}
-
 // Parse a 0x30-byte table header. The page scanner (tableFromBlock) rejects
 // the shared in-module dummy node that hash-empty tables point at; zeroRecoil
 // accepts it with allowDummy and then skips the hash-node walk.
@@ -502,15 +520,20 @@ bool tableFromBlock(const uint8_t* b, Table& t) {
     return parseTable(b, t, false);
 }
 
-bool readNodes(const Table& t, std::vector<uint8_t>& out) {
-    out.clear();
+// Read the node array into a reusable buffer. The buffer is sized to the
+// largest array seen so far, so later tables allocate nothing and the bytes
+// are not zero-filled before every read.
+bool readNodesInto(const Table& t, std::vector<uint8_t>& buf, size_t& size) {
+    size = 0;
     if (!plausible(t.node))
         return true;
-    const size_t size = (size_t)Offsets::LuauObject::node_size << t.lsz;
-    if (size == 0 || size > ((size_t)Offsets::LuauObject::node_size << 18))
+    const size_t bytes = (size_t)Offsets::LuauObject::node_size << t.lsz;
+    if (bytes == 0 || bytes > ((size_t)Offsets::LuauObject::node_size << 18))
         return false;
-    out.resize(size);
-    return readBytes(t.node, out.data(), size);
+    if (buf.size() < bytes)
+        buf.resize(bytes);
+    size = bytes;
+    return readBytes(t.node, buf.data(), bytes);
 }
 
 bool readTstring(uptr ts, std::string& out) {
@@ -585,13 +608,10 @@ bool keyTextMatches(uptr ts, const std::string& key) {
     return readTstring(ts, text) && text == key;
 }
 
-std::vector<Page> allPages() {
+// Fallback for a build whose page roots moved: scan the whole head area and
+// follow every plausible link like the old implementation did.
+std::vector<Page> wideAllPages(const std::vector<uptr>& list) {
     std::vector<Page> out;
-    const std::vector<uptr> list = globals();
-    // queued = in todo or already read; okPages = readPage succeeded, so the
-    // page's links (including page_next_all) are already followed. A head
-    // qword that only looks plausible stays out of okPages until it is read,
-    // so a failed candidate cannot cut a page chain short.
     std::unordered_set<uptr> queued;
     std::unordered_set<uptr> okPages;
     std::vector<uptr> todo;
@@ -600,9 +620,6 @@ std::vector<Page> allPages() {
             todo.push_back(addr);
     };
     for (uptr g : list) {
-        // Same page sources as pages(g), but a page already reached through
-        // another global (Actor VMs can share page chains) is not walked or
-        // read again.
         uptr head[0x300 / 8]{};
         if (readBytes(g, head, sizeof(head))) {
             for (uptr p : head)
@@ -628,7 +645,7 @@ std::vector<Page> allPages() {
             walkRoot(Offsets::LuauGlobal::gcopages_domains + i * Offsets::LuauGlobal::gcopages_domain_stride);
     }
     while (!todo.empty()) {
-        uptr addr = todo.back();
+        const uptr addr = todo.back();
         todo.pop_back();
         Page page{};
         uptr links[4]{};
@@ -642,6 +659,66 @@ std::vector<Page> allPages() {
         }
     }
     return out;
+}
+
+std::vector<Page> allPages() {
+    std::vector<Page> out;
+    const std::vector<uptr> list = globals();
+    if (list.empty())
+        return out;
+
+    // Walk only the real all-pages roots and the links of the pages reached
+    // from them. The old version also treated every plausible qword in the
+    // first 0x300 bytes of a global as a page, which pulled in thousands of
+    // random heap objects with false page headers and made the prepass read
+    // about 2x more memory. Following every link of the reached pages keeps
+    // the same coverage as the old walk without the random head seeds.
+    std::unordered_set<uptr> seen;
+    std::vector<uptr> todo;
+    auto consider = [&](uptr addr) {
+        if (plausible(addr) && seen.insert(addr).second)
+            todo.push_back(addr);
+    };
+    auto walkRoot = [&](uptr root) {
+        uptr p = 0;
+        if (read(root, p) && plausible(p))
+            consider(p);
+    };
+    for (uptr g : list) {
+        walkRoot(g + Offsets::LuauGlobal::gcopages);
+        walkRoot(g + Offsets::LuauGlobal::gcopages_large);
+        for (uptr i = 0; i < (uptr)Offsets::LuauGlobal::gcopages_domain_count; ++i)
+            walkRoot(g + Offsets::LuauGlobal::gcopages_domains + i * Offsets::LuauGlobal::gcopages_domain_stride);
+    }
+    while (!todo.empty()) {
+        const uptr addr = todo.back();
+        todo.pop_back();
+        Page page{};
+        uptr links[4]{};
+        if (!readPage(addr, page, links)) {
+            // One malformed header must not cut the all-pages chain short:
+            // still follow its page_next_all link.
+            uptr next = 0;
+            if (read(addr + Offsets::LuauGlobal::page_next_all, next) && next && next != addr)
+                consider(next);
+            continue;
+        }
+        out.push_back(page);
+        for (uptr link : links) {
+            if (link)
+                consider(link);
+        }
+    }
+    bool anyTable = false;
+    for (const Page& pg : out) {
+        if (pg.block == 0x30) {
+            anyTable = true;
+            break;
+        }
+    }
+    if (anyTable)
+        return out;
+    return wideAllPages(list);
 }
 
 } // namespace
@@ -756,6 +833,12 @@ struct SetCache {
     double lastDeepMs = 0;
     double lastDeadMs = 0;
     size_t lastPages = 0;
+    uint64_t lastWriteCalls = 0;
+    uint64_t lastWriteFast = 0;
+    uint64_t lastWriteFallbacks = 0;
+    uint64_t writeCallsTotal = 0;
+    uint64_t writeFastTotal = 0;
+    uint64_t writeFallbacksTotal = 0;
 };
 
 // Shared key-string cache for the rebuild workers: key-string pointer -> item
@@ -791,12 +874,87 @@ struct TextCache {
     }
 };
 
+// Small open-addressing map for key-string pointer -> item index. The table
+// scan looks up the key pointer of every hash node (millions per rebuild), so
+// a flat probe is much faster than an unordered_map lookup. Only the handful
+// of key strings of the item list are stored (interned once per VM).
+struct FlatKeyMap {
+    static constexpr size_t kCap = 1024; // power of two
+    struct Slot {
+        uptr key = 0;
+        int value = -1;
+    };
+    std::array<Slot, kCap> slots{};
+    // Overflow keys beyond kCap; normal item lists stay in the flat table.
+    std::vector<std::pair<uptr, int>> overflow;
+
+    static size_t bucket(uptr key) {
+        uint64_t x = (uint64_t)key;
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        return (size_t)x & (kCap - 1);
+    }
+    int find(uptr key) const {
+        size_t i = bucket(key);
+        for (size_t n = 0; n < kCap; ++n) {
+            const Slot& s = slots[i];
+            if (s.value < 0)
+                return -1;
+            if (s.key == key)
+                return s.value;
+            i = (i + 1) & (kCap - 1);
+        }
+        for (const auto& kv : overflow) {
+            if (kv.first == key)
+                return kv.second;
+        }
+        return -1;
+    }
+    void set(uptr key, int value) {
+        size_t i = bucket(key);
+        for (size_t n = 0; n < kCap; ++n) {
+            Slot& s = slots[i];
+            if (s.value < 0) {
+                s.key = key;
+                s.value = value;
+                return;
+            }
+            if (s.key == key) {
+                s.value = value;
+                return;
+            }
+            i = (i + 1) & (kCap - 1);
+        }
+        for (auto& kv : overflow) {
+            if (kv.first == key) {
+                kv.second = value;
+                return;
+            }
+        }
+        overflow.emplace_back(key, value);
+    }
+    template <class Fn>
+    void forEach(Fn&& fn) const {
+        for (const Slot& s : slots) {
+            if (s.value >= 0)
+                fn(s.key, s.value);
+        }
+        for (const auto& kv : overflow)
+            fn(kv.first, kv.second);
+    }
+};
+
 // Where scanTable() stores what it finds: directly in a SetCache for the
 // single-thread scans, or in one worker's local sink during a rebuild, which
 // is merged into the cache after the workers finish.
 struct CacheSink {
     explicit CacheSink(SetCache& cache) : c(cache) {}
-    std::unordered_map<uptr, int>& ptr() { return c.ptrToItem; }
+    int lookupKey(uptr ks) const {
+        auto it = c.ptrToItem.find(ks);
+        return it == c.ptrToItem.end() ? -1 : it->second;
+    }
+    void addKey(uptr ks, int ki) { c.ptrToItem[ks] = ki; }
     std::unordered_set<uptr>& tables() { return c.hitTables; }
     std::vector<Hit>& hitsFor(size_t i) { return c.entries[i].hits; }
     SetCache& c;
@@ -804,18 +962,19 @@ struct CacheSink {
 
 struct ScanSink {
     explicit ScanSink(size_t count) : hits(count) {}
-    std::unordered_map<uptr, int>& ptr() { return ptrToItem; }
+    int lookupKey(uptr ks) const { return keys.find(ks); }
+    void addKey(uptr ks, int ki) { keys.set(ks, ki); }
     std::unordered_set<uptr>& tables() { return hitTables; }
     std::vector<Hit>& hitsFor(size_t i) { return hits[i]; }
-    std::unordered_map<uptr, int> ptrToItem;
+    FlatKeyMap keys;
     std::unordered_set<uptr> hitTables;
     std::vector<std::vector<Hit>> hits;
 };
 
 // Sink for the rebuild pre-pass that only records key-string objects.
 struct KeySink {
-    std::unordered_map<uptr, int>& ptr() { return map; }
-    std::unordered_map<uptr, int> map;
+    void addKey(uptr ks, int ki) { keys.set(ks, ki); }
+    FlatKeyMap keys;
 };
 
 std::mutex setLock;
@@ -843,6 +1002,94 @@ bool sameItems(const std::vector<Entry>& entries, const std::vector<Item>& items
             return false;
     }
     return true;
+}
+
+void fillCounts(const SetCache& c, std::vector<int>& out) {
+    out.assign(c.entries.size(), 0);
+    for (size_t i = 0; i < c.entries.size(); ++i)
+        out[i] = static_cast<int>(c.entries[i].hits.size());
+}
+
+void fillStats(const SetCache& c, CacheStats& out) {
+    out = CacheStats{};
+    for (const Entry& e : c.entries)
+        out.hits += static_cast<int>(e.hits.size());
+    out.wroteLast = static_cast<int>(c.wroteLast);
+    out.wroteTotal = static_cast<int>(c.wroteTotal);
+    out.valueOkLast = static_cast<int>(c.valueOkLast);
+    out.deepZeroedLast = static_cast<int>(c.deepZeroedLast);
+    out.deepZeroedTotal = static_cast<int>(c.deepZeroedTotal);
+    out.rebuildMs = c.lastRebuildMs;
+    out.incrementalMs = c.lastIncrementalMs;
+    out.prepassMs = c.lastPrepassMs;
+    out.scanMs = c.lastScanMs;
+    out.validateMs = c.lastValidateMs;
+    out.deepMs = c.lastDeepMs;
+    out.deadMs = c.lastDeadMs;
+    out.pages = static_cast<int>(c.lastPages);
+    out.writeCalls = static_cast<int>(c.lastWriteCalls);
+    out.writeFast = static_cast<int>(c.lastWriteFast);
+    out.writeFallbacks = static_cast<int>(c.lastWriteFallbacks);
+    out.writeCallsTotal = static_cast<int>(c.writeCallsTotal);
+    out.writeFastTotal = static_cast<int>(c.writeFastTotal);
+    out.writeFallbacksTotal = static_cast<int>(c.writeFallbacksTotal);
+    out.globals = static_cast<int>(c.globals.size());
+}
+
+// Last completed status per cache, so /pfmods/state keeps real counters while
+// a pass holds setLock instead of falling back to zero-filled defaults.
+struct StatusSnapshot {
+    pid_t pid = 0;
+    uptr base = 0;
+    uptr game = 0;
+    std::vector<Item> items;
+    std::vector<int> counts;
+    CacheStats stats;
+};
+std::mutex snapshotLock;
+std::vector<StatusSnapshot> snapshots;
+
+bool sameShape(const std::vector<Item>& left, const std::vector<Item>& right) {
+    if (left.size() != right.size())
+        return false;
+    for (size_t i = 0; i < left.size(); ++i) {
+        const Item& a = left[i];
+        const Item& b = right[i];
+        if (a.key != b.key || a.isBool != b.isBool || a.deep != b.deep ||
+            a.bucket != b.bucket || a.sub != b.sub)
+            return false;
+    }
+    return true;
+}
+
+void publishSnapshot(const SetCache& c, const std::vector<Item>& items) {
+    StatusSnapshot snap;
+    snap.pid = c.pid;
+    snap.base = c.base;
+    snap.game = c.game;
+    snap.items = items;
+    fillCounts(c, snap.counts);
+    fillStats(c, snap.stats);
+    std::lock_guard hold(snapshotLock);
+    snapshots.erase(std::remove_if(snapshots.begin(), snapshots.end(), [&](const StatusSnapshot& s) {
+        return s.pid == snap.pid && s.base == snap.base && s.game == snap.game && sameShape(s.items, items);
+    }), snapshots.end());
+    if (snapshots.size() >= 16)
+        snapshots.erase(snapshots.begin());
+    snapshots.push_back(std::move(snap));
+}
+
+void pruneSnapshots(pid_t pid, uptr base, uptr game) {
+    std::lock_guard hold(snapshotLock);
+    snapshots.erase(std::remove_if(snapshots.begin(), snapshots.end(), [&](const StatusSnapshot& s) {
+        if (s.pid != pid || s.base != base || s.game != game)
+            return true;
+        for (const SetCache& c : setCaches) {
+            if (c.pid == s.pid && c.base == s.base && c.game == s.game && sameItems(c.entries, s.items))
+                return false;
+        }
+        return true;
+    }), snapshots.end());
 }
 
 bool readHdr(uptr addr, PageHdr& h) {
@@ -910,7 +1157,7 @@ void collectKeyString(Sink& sink, const std::vector<Item>& items, uptr addr, con
         return;
     for (size_t i = 0; i < items.size(); ++i) {
         if (items[i].key.size() == len && std::memcmp(b + data, items[i].key.data(), len) == 0) {
-            sink.ptr()[addr] = (int)i;
+            sink.addKey(addr, (int)i);
             return;
         }
     }
@@ -1025,6 +1272,7 @@ void addWatch(SetCache& c, uptr table, uptr page, const uint8_t* block, int64_t 
 // skipped; only the array part is read.
 // Returns how many impulse slots were written to 0.
 int zeroRecoil(uptr root, std::vector<DeepTable>* out = nullptr) {
+    thread_local std::vector<uint8_t> nodes;
     std::unordered_set<uptr> seen;
     std::vector<uptr> todo;
     todo.push_back(root);
@@ -1093,10 +1341,10 @@ int zeroRecoil(uptr root, std::vector<DeepTable>* out = nullptr) {
             }
         }
         // Dummy nodes (inside the module) have no hash entries to walk.
-        std::vector<uint8_t> nodes;
-        if (inModule(t.node) || !readNodes(t, nodes))
+        size_t nodeBytes = 0;
+        if (inModule(t.node) || !readNodesInto(t, nodes, nodeBytes))
             continue;
-        for (size_t o = 0; o + Offsets::LuauObject::node_size <= nodes.size(); o += Offsets::LuauObject::node_size) {
+        for (size_t o = 0; o + Offsets::LuauObject::node_size <= nodeBytes; o += Offsets::LuauObject::node_size) {
             int32_t vtt = 0;
             std::memcpy(&vtt, &nodes[o + Offsets::LuauObject::tv_tt], 4);
             if ((vtt & 0xF) != ttTable)
@@ -1169,21 +1417,24 @@ bool zeroRecoilCached(uptr rootAddr, const DeepCacheEntry& cache, int& zeroed) {
 bool childTable(const Table& t, const std::string& name, uptr& out) {
     if (inModule(t.node))
         return false;
-    std::vector<uint8_t> nodes;
-    if (!readNodes(t, nodes))
+    thread_local std::vector<uint8_t> nodes;
+    size_t nodeBytes = 0;
+    if (!readNodesInto(t, nodes, nodeBytes))
         return false;
-    for (size_t o = 0; o + Offsets::LuauObject::node_size <= nodes.size(); o += Offsets::LuauObject::node_size) {
-        if ((nodes[o + Offsets::LuauObject::node_keytt] & 0xF) != tvString)
+    const uint8_t* data = nodes.data();
+    for (size_t o = 0; o + Offsets::LuauObject::node_size <= nodeBytes; o += Offsets::LuauObject::node_size) {
+        const uint8_t* nb = data + o;
+        if ((nb[Offsets::LuauObject::node_keytt] & 0xF) != tvString)
             continue;
-        const uptr ks = u64(&nodes[o + Offsets::LuauObject::node_key]);
+        const uptr ks = u64(nb + Offsets::LuauObject::node_key);
         std::string key;
         if (!readTstring(ks, key) || key != name)
             continue;
         int32_t vtt = 0;
-        std::memcpy(&vtt, &nodes[o + Offsets::LuauObject::tv_tt], 4);
+        std::memcpy(&vtt, &nb[Offsets::LuauObject::tv_tt], 4);
         if ((vtt & 0xF) != ttTable)
             return false;
-        out = u64(&nodes[o]);
+        out = u64(nb);
         return out != 0;
     }
     return false;
@@ -1245,8 +1496,9 @@ int scanTable(Sink& sink, const std::vector<Item>& items, uptr tableAddr, uptr p
     Table t{};
     if (!tableFromBlock(block, t))
         return 0;
-    std::vector<uint8_t> nodes;
-    if (!readNodes(t, nodes))
+    thread_local std::vector<uint8_t> nodes;
+    size_t nodeBytes = 0;
+    if (!readNodesInto(t, nodes, nodeBytes))
         return 0;
     if (verifyBlock) {
         uint8_t after[0x30];
@@ -1257,16 +1509,16 @@ int scanTable(Sink& sink, const std::vector<Item>& items, uptr tableAddr, uptr p
             return 0;
     }
     const size_t count = items.size();
-    auto& ptrToItem = sink.ptr();
     int found = 0;
-    for (size_t o = 0; o + Offsets::LuauObject::node_size <= nodes.size(); o += Offsets::LuauObject::node_size) {
-        if ((nodes[o + Offsets::LuauObject::node_keytt] & 0xF) != tvString)
+    const uint8_t* data = nodes.data();
+    for (size_t o = 0; o + Offsets::LuauObject::node_size <= nodeBytes; o += Offsets::LuauObject::node_size) {
+        const uint8_t* nb = data + o;
+        if ((nb[Offsets::LuauObject::node_keytt] & 0xF) != tvString)
             continue;
-        const uptr ks = u64(&nodes[o + Offsets::LuauObject::node_key]);
-        int ki = -1;
-        auto pit = ptrToItem.find(ks);
-        if (pit != ptrToItem.end() && pit->second >= 0 && (size_t)pit->second < count)
-            ki = pit->second;
+        const uptr ks = u64(nb + Offsets::LuauObject::node_key);
+        int ki = sink.lookupKey(ks);
+        if (ki >= 0 && (size_t)ki >= count)
+            ki = -1;
         if (ki < 0 && allowText) {
             int matched = -1;
             const bool cached = textCache && textCache->find(ks, matched);
@@ -1278,13 +1530,13 @@ int scanTable(Sink& sink, const std::vector<Item>& items, uptr tableAddr, uptr p
             }
             if (matched >= 0 && (size_t)matched < count) {
                 ki = matched;
-                ptrToItem[ks] = ki;
+                sink.addKey(ks, ki);
             }
         }
         if (ki < 0)
             continue;
         int32_t vtt = 0;
-        std::memcpy(&vtt, &nodes[o + Offsets::LuauObject::tv_tt], 4);
+        std::memcpy(&vtt, &nb[Offsets::LuauObject::tv_tt], 4);
         const int kind = vtt & 0xF;
         const Item& it = items[(size_t)ki];
         if (it.deep) {
@@ -1313,7 +1565,7 @@ int scanTable(Sink& sink, const std::vector<Item>& items, uptr tableAddr, uptr p
             // call.
             if (kind == ttTable) {
                 if (!parked(it))
-                    applyBucket(u64(&nodes[o]), it.sub, it.num);
+                    applyBucket(u64(nb), it.sub, it.num);
                 Hit h;
                 h.table = tableAddr;
                 h.node = t.node;
@@ -1405,7 +1657,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
     // of a text read / shared cache lock for every node key. Keys longer than
     // the small-block coverage keep the old text-matching path.
     std::vector<char> textMask(items.size(), 0);
-    std::unordered_map<uptr, int> preKeys;
+    FlatKeyMap preKeys;
     // 0x30 pages whose prepass read failed; workers retry keys there.
     std::unordered_set<uptr> missedPrepass;
     constexpr uint32_t kMaxKeyBlock = 0x40;
@@ -1435,7 +1687,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
         const unsigned keyHw = std::thread::hardware_concurrency();
         size_t keyWorkers = 1;
         if (smallPages.size() >= 32 && keyHw > 1)
-            keyWorkers = std::clamp<size_t>(keyHw - 1, 1, 6);
+            keyWorkers = std::clamp<size_t>(keyHw - 1, 1, 10);
         keyWorkers = std::min(keyWorkers, smallPages.size());
         if (keyWorkers < 1)
             keyWorkers = 1;
@@ -1467,11 +1719,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
         if (keyWorkers == 1) {
             keyWork(0);
         } else {
-            memory::Target target{};
-            target.handle = memory::processHandle();
-            target.pid = pid;
-            target.base = base;
-            target.arch = CPU_TYPE_X86_64;
+            memory::Target target = workerTarget(memory::processHandle(), pid, base);
             std::vector<std::thread> threads;
             threads.reserve(keyWorkers - 1);
             for (size_t wi = 1; wi < keyWorkers; ++wi) {
@@ -1489,8 +1737,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
                 thread.join();
         }
         for (size_t wi = 0; wi < keyWorkers; ++wi) {
-            for (const auto& kv : keySinks[wi].map)
-                preKeys.emplace(kv.first, kv.second);
+            keySinks[wi].keys.forEach([&](uptr key, int value) { preKeys.set(key, value); });
             for (uptr page : missedLists[wi])
                 missedPrepass.insert(page);
         }
@@ -1506,7 +1753,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
     const unsigned hardware = std::thread::hardware_concurrency();
     size_t workers = 1;
     if (workPages.size() >= 16 && hardware > 1)
-        workers = std::clamp<size_t>(hardware - 1, 1, 6);
+        workers = std::clamp<size_t>(hardware - 1, 1, 10);
     workers = std::min(workers, workPages.size());
     if (workers < 1)
         workers = 1;
@@ -1516,7 +1763,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
     sinks.reserve(workers);
     for (size_t i = 0; i < workers; ++i) {
         sinks.emplace_back(items.size());
-        sinks.back().ptrToItem = preKeys;
+        sinks.back().keys = preKeys;
     }
     std::vector<std::vector<std::pair<uptr, PageSnap>>> snaps(workers);
     TextCache textCache;
@@ -1548,7 +1795,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
                     // The prepass mapped the key strings of every page it could
                     // read; a page whose prepass read failed falls back to the
                     // per-page string pass here.
-                    if (tt == ttString && missedPrepass.count(pg.addr))
+                    if (tt == ttString && !missedPrepass.empty() && missedPrepass.count(pg.addr))
                         collectKeyString(sink, items, addr, b, pg.block);
                     if (tt == ttTable)
                         scanTable(sink, items, addr, pg.addr, b, allowText, &textMask, &textCache, false);
@@ -1569,11 +1816,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
     } else {
         // Worker threads do not inherit the calling thread's memory target, so
         // each one points at the same process for its small reads.
-        memory::Target target{};
-        target.handle = memory::processHandle();
-        target.pid = pid;
-        target.base = base;
-        target.arch = CPU_TYPE_X86_64;
+        memory::Target target = workerTarget(memory::processHandle(), pid, base);
         std::vector<std::thread> threads;
         threads.reserve(workers - 1);
         for (size_t wi = 1; wi < workers; ++wi) {
@@ -1593,8 +1836,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
 
     const auto rbWorkEnd = std::chrono::steady_clock::now();
     for (size_t wi = 0; wi < workers; ++wi) {
-        for (const auto& kv : sinks[wi].ptrToItem)
-            c.ptrToItem.emplace(kv.first, kv.second);
+        sinks[wi].keys.forEach([&](uptr key, int value) { c.ptrToItem.emplace(key, value); });
         for (uptr t : sinks[wi].hitTables)
             c.hitTables.insert(t);
         for (size_t i = 0; i < c.entries.size() && i < items.size(); ++i) {
@@ -1615,6 +1857,7 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
 
 int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Progress* progress = nullptr) {
     const auto vStart = std::chrono::steady_clock::now();
+    const memory::WriteStats wBefore = memory::writeStats();
     double deepMs = 0;
     int valid = 0;
     c.valueOkLast = 0;
@@ -1849,13 +2092,12 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
         const unsigned hardware = std::thread::hardware_concurrency();
         size_t deepWorkers = 1;
         if (deepTasks.size() >= 2 && hardware > 1)
-            deepWorkers = std::clamp<size_t>(hardware - 1, 1, 6);
+            deepWorkers = std::clamp<size_t>(hardware - 1, 1, 10);
         deepWorkers = std::min(deepWorkers, deepTasks.size());
         if (deepWorkers <= 1) {
             deepWork();
         } else {
-            memory::Target target{};
-            target.handle = memory::processHandle();
+            memory::Target target = workerTarget(memory::processHandle(), c.pid, c.base);
             std::vector<std::thread> threads;
             threads.reserve(deepWorkers - 1);
             for (size_t wi = 1; wi < deepWorkers; ++wi) {
@@ -1917,6 +2159,13 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
             addWatch(c, table, 0, b, nowMs);
     }
     pruneHitTables(c, std::move(deadTables));
+    const memory::WriteStats wAfter = memory::writeStats();
+    c.lastWriteCalls = wAfter.calls - wBefore.calls;
+    c.lastWriteFast = wAfter.fast - wBefore.fast;
+    c.lastWriteFallbacks = wAfter.fallbacks - wBefore.fallbacks;
+    c.writeCallsTotal += c.lastWriteCalls;
+    c.writeFastTotal += c.lastWriteFast;
+    c.writeFallbacksTotal += c.lastWriteFallbacks;
     const auto vEnd = std::chrono::steady_clock::now();
     c.lastValidateMs = std::chrono::duration<double, std::milli>(vEnd - vStart).count();
     c.lastDeepMs = deepMs;
@@ -2236,6 +2485,23 @@ int setgc(const std::vector<Item>& items, Progress* progress) {
         setCaches.emplace_back();
         cache = &setCaches.back();
     }
+    // Publish the finished pass before setLock is released, so status requests
+    // see the new counters at once; a request during a pass reads the previous
+    // snapshot instead of zeros.
+    struct Publish {
+        const SetCache* cache;
+        const std::vector<Item>* items;
+        pid_t pid;
+        uptr base;
+        uptr game;
+        ~Publish() {
+            try {
+                publishSnapshot(*cache, *items);
+                pruneSnapshots(pid, base, game);
+            } catch (...) {
+            }
+        }
+    } publish{cache, &items, pid, base, game};
 
     const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -2272,8 +2538,19 @@ std::vector<int> hitCounts(const std::vector<Item>& items) {
     const uptr game = gov::game(base);
     if (!game)
         return out;
-    // A running setgc() pass holds the lock for its whole scan. Status
-    // requests must still answer, so skip the counters instead of waiting.
+    // Prefer the last completed pass; it stays valid while setgc() holds the
+    // lock for its scan, so status requests never flash zero counters.
+    {
+        std::lock_guard snapHold(snapshotLock);
+        for (const StatusSnapshot& s : snapshots) {
+            if (s.pid != pid || s.base != base || s.game != game || !sameShape(s.items, items))
+                continue;
+            out = s.counts;
+            out.resize(items.size(), 0);
+            return out;
+        }
+    }
+    // No completed pass yet for this list: try the live cache without waiting.
     std::unique_lock hold(setLock, std::try_to_lock);
     if (!hold.owns_lock())
         return out;
@@ -2287,8 +2564,10 @@ std::vector<int> hitCounts(const std::vector<Item>& items) {
     return out;
 }
 
-CacheStats stats(const std::vector<Item>& items) {
+CacheStats stats(const std::vector<Item>& items, std::vector<int>* counts) {
     CacheStats out{};
+    if (counts)
+        counts->assign(items.size(), 0);
     if (items.empty())
         return out;
     const pid_t pid = memory::processId();
@@ -2296,29 +2575,30 @@ CacheStats stats(const std::vector<Item>& items) {
     const uptr game = gov::game(base);
     if (!game)
         return out;
-    // A running setgc() pass holds the lock for its whole scan. Status
-    // requests must still answer, so skip the counters instead of waiting.
+    // Prefer the last completed pass; it stays valid while setgc() holds the
+    // lock for its scan, so status requests never flash zero counts/timings.
+    {
+        std::lock_guard snapHold(snapshotLock);
+        for (const StatusSnapshot& s : snapshots) {
+            if (s.pid != pid || s.base != base || s.game != game || !sameShape(s.items, items))
+                continue;
+            if (counts) {
+                *counts = s.counts;
+                counts->resize(items.size(), 0);
+            }
+            return s.stats;
+        }
+    }
+    // No completed pass yet for this list: try the live cache without waiting.
     std::unique_lock hold(setLock, std::try_to_lock);
     if (!hold.owns_lock())
         return out;
     for (const SetCache& c : setCaches) {
         if (c.pid != pid || c.base != base || c.game != game || !sameItems(c.entries, items))
             continue;
-        for (const Entry& e : c.entries)
-            out.hits += static_cast<int>(e.hits.size());
-        out.wroteLast = static_cast<int>(c.wroteLast);
-        out.wroteTotal = static_cast<int>(c.wroteTotal);
-        out.valueOkLast = static_cast<int>(c.valueOkLast);
-        out.deepZeroedLast = static_cast<int>(c.deepZeroedLast);
-        out.deepZeroedTotal = static_cast<int>(c.deepZeroedTotal);
-        out.rebuildMs = c.lastRebuildMs;
-        out.incrementalMs = c.lastIncrementalMs;
-        out.prepassMs = c.lastPrepassMs;
-        out.scanMs = c.lastScanMs;
-        out.validateMs = c.lastValidateMs;
-        out.deepMs = c.lastDeepMs;
-        out.deadMs = c.lastDeadMs;
-        out.pages = static_cast<int>(c.lastPages);
+        fillStats(c, out);
+        if (counts)
+            fillCounts(c, *counts);
         break;
     }
     return out;

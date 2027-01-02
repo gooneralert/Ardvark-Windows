@@ -468,7 +468,8 @@ emits every PF key with NaN for off mods, so a toggle only changes values and
 never the list shape. `sameItems()` therefore compares only the key shape
 (isBool/deep/bucket/sub), not num/flag, which also stops Fisch `big_bar_pct`
 slider changes from rescanning. The first scan is faster too: `rebuild()`
-splits the 0x30 pages over <=6 worker threads (each gets its own memory Target
+splits the 0x30 pages over worker threads (cap raised from 6 to 10 in apply
+speed 2 below; each gets its own memory Target
 and ScanSink; hits/ptrToItem merge afterwards), key-string matching reads the
 length + 12 prefix bytes in one call (`matchKey` with a shared sharded
 `TextCache`), non-table `blockSig` hashes 8-byte words, and progress is fed
@@ -541,8 +542,8 @@ Changes in setgc.cpp:
   zero walk saves the layer tables it zeroed; later zero passes only re-read
   the root header and cached 4-number layer tables (`zeroRecoilCached`) and
   fall back to a full graph walk when a table changed. Deep entries are
-  validated last and their zeroing runs in parallel (<=6 workers, progress
-  90..96%).
+  validated last and their zeroing runs in parallel (cap raised from 6 to 10
+  in apply speed 2 below; progress 90..96%).
 - The rebuild prepass also runs on workers and merges each worker's key map
   (its time is reported as `prepassMs`; the 0..70% bar span is the page scan).
   `allPages()` walks all globals with one shared seen set, so shared page
@@ -551,3 +552,45 @@ Changes in setgc.cpp:
   cannot move the bar backwards. Deep caches are re-walked every 64th check.
 - Dead-table rescans share one `TextCache`, and `incremental()` rechecks
   `ptrToItem` keys with one 16-byte length+prefix read (`keyTextMatches`).
+
+Phantom Forces apply speed 2 (Windows-only, live PF heap, 2027-01-01):
+`WriteProcessMemory` costs ~0.4 ms per 8-byte store when the page is a
+Roblox Luau heap page, while `NtWriteVirtualMemory` on the same slot costs
+~1.2 us (module data and fresh `VirtualAllocEx` pages are fast with WPM). A
+mod toggle that rewrote 1436 slots froze the pass for more than 2 s; enabling
+unlockkills cold took ~4.7 s. Changes in `memory.cpp` and `setgc.cpp`:
+- `memory::write` tries `NtWriteVirtualMemory` first (resolved from ntdll at
+  runtime) and keeps `WriteProcessMemory` plus the `VirtualProtectEx`
+  non-executable RW window as fallback, with the same pre-write rechecks.
+  `memory::writeStats()` counts calls/fast/fallbacks; `/pfmods/state` timings
+  adds `writeCalls`, `writeFast`, `writeFallbacks`, their cumulative totals
+  (`writeCallsTotal`, `writeFastTotal`, `writeFallbacksTotal`) and `globals`.
+  `stats(items, &counts)` serves counts and stats from one snapshot of the
+  last completed pass, so status requests neither flash zeros while a pass
+  holds the cache lock nor mix two passes.
+- `allPages()` now walks only the real page-list roots (`gcopages`,
+  `gcopages_large`, the 8 domain roots) and follows all four page links in a
+  BFS, breaking a malformed header without cutting the chain (`page_next_all`
+  is still followed). The old wide scan seeded every plausible qword in the
+  global head area and pulled in ~9k pages with false headers; live PF now
+  finds 4 globals, ~2,840 0x30 pages and 17,172 PF hits.
+- Rebuild, prepass and deep-recoil worker caps raised from 6 to 10 (Ryzen 5
+  5600, 12 logical CPUs). Bulk reads cover `vmOk`, `scanWrapper`,
+  `scanActorVms` and the ScriptContext member scan, with per-word or chunk
+  fallbacks when the window is not readable (ScriptContext can end before
+  0x2000). `moduleEnd()` caches the PE range per thread/pid/base without a
+  shared mutex; the worker hot path uses `FlatKeyMap` instead of
+  `unordered_map` (with an overflow vector past 1024 keys), and
+  `scanTable`/`zeroRecoil`/`childTable` reuse one thread_local node buffer
+  (`readNodesInto`). All three worker loops share
+  `workerTarget()` so every thread has the same pid/base/arch (the deep-recoil
+  target previously left them zero, which changed dummy-node detection). The
+  old wide head walk is now a separate `wideAllPages()` fallback; the unused
+  `pages()` copy is gone.
+- Live timings: cold rebuild 275 -> 158 ms (prepass 5.3 ms, scan 115 ms,
+  pages 2842, 17,172 hits); steady incremental ~35 -> 25-35 ms (validate
+  ~25 ms, deep ~2.4 ms, page sweep 6 ms). PATCH `aimwalkspeed_mult` 2 -> 3
+  wrote 1436 slots inside the same 25 ms validate pass with `writeFast=1436`,
+  `writeFallbacks=0`; unlockkills cold enable dropped from ~4.7 s to ~0.23 s
+  (5,441 hits). Game effect (recoil/sway visuals) was not manually checked in
+  game; timings and hit/write counters are from `/pfmods/state`.
