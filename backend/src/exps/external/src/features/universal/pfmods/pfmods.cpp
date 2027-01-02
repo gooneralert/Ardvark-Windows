@@ -60,10 +60,13 @@ void buildItems(const Settings& settings, std::vector<luagc::Item>& items) {
     // Every key is always present; a mod that is off carries the parked target.
     const double sway = settings.sway ? 0.0 : kOff;
     append(items, {"walkswayamphipmult", "walkswayampaimmult", "walkswayrothipmult", "walkswayrotaimmult",
-                      "idleswayamphipmult", "idleswayampaimmult"}, sway);
+                      "idleswayamphipmult", "idleswayampaimmult", "swayamp", "swayspeed", "steadyspeed",
+                      "breathspeed"}, sway);
     const double recoil = settings.recoil ? 0.0 : kOff;
     items.push_back({"recoil", false, recoil, false, true});
-    append(items, {"hipfirespread", "aimfirespread", "spread"}, recoil);
+    // The current game build has no "aimfirespread" string; zeroing the hip
+    // spread, the optional cone spread and the recoil table covers all of it.
+    append(items, {"hipfirespread", "spread"}, recoil);
     append(items, {"timescale"}, settings.instantReload ? 0.0 : kOff);
     append(items, {"aimwalkspeedmult"}, settings.aimWalkSpeed ? settings.aimWalkSpeedMult : kOff);
     const bool crossSmall = settings.crosshair == "Small";
@@ -88,6 +91,36 @@ bool sameItems(const std::vector<luagc::Item>& left, const std::vector<luagc::It
         }
     }
     return true;
+}
+
+bool itemActive(const luagc::Item& item) {
+    return item.isBool || !std::isnan(item.num);
+}
+
+int activeItemCount(const std::vector<luagc::Item>& items) {
+    int count = 0;
+    for (const luagc::Item& item : items)
+        if (itemActive(item))
+            ++count;
+    return count;
+}
+
+// True when an active target appears or changes. A toggle that only parks an
+// item needs no rescan; turning a mod on or moving a slider does.
+bool activeTargetChanged(const std::vector<luagc::Item>& items, const std::vector<luagc::Item>& last) {
+    if (items.size() != last.size())
+        return true;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const luagc::Item& a = items[i];
+        const luagc::Item& b = last[i];
+        if (!itemActive(a))
+            continue;
+        if (!itemActive(b) || a.flag != b.flag || a.isBool != b.isBool)
+            return true;
+        if (!a.isBool && a.num != b.num)
+            return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -134,6 +167,7 @@ int run(bool) {
         // the loading bar from zero for the pass that applies it. The parked
         // NaN target counts as a target value here, unlike setgc's cache match.
         const bool changed = !haveLast || !sameItems(items, lastItems);
+        const bool rescan = haveLast && changed && activeTargetChanged(items, lastItems);
         if (changed) {
             lastItems = items;
             haveLast = true;
@@ -142,14 +176,26 @@ int run(bool) {
             dApplying.store(true);
             searchUntil = std::chrono::steady_clock::now() + searchTime;
         }
-        const int hits = luagc::setgc(items, &dProgress);
+        // Turning a mod on or changing a slider value forces one full heap
+        // scan and write pass over the current live tables. The bar therefore
+        // cannot finish while a live weapon table is still waiting for the
+        // slow incremental page sweep.
+        const int hits = luagc::setgc(items, &dProgress, rescan);
         dHits.store(hits);
         dCalls.fetch_add(1);
-        if (!applied && hits > 0) {
-            // At least one table matched, so the mods are in effect now.
-            applied = true;
-            dApplying.store(false);
-            dSeq.fetch_add(1);
+        if (!applied) {
+            const int active = activeItemCount(items);
+            std::vector<int> counts;
+            const luagc::CacheStats st = luagc::stats(items, &counts);
+            const bool complete = active == 0 ||
+                (hits > 0 && st.activeItemsLast == active && st.activeHitsLast > 0 &&
+                    st.missingItemsLast == 0 && st.unmetLast == 0);
+            if (complete) {
+                applied = true;
+                dProgress.finish();
+                dApplying.store(false);
+                dSeq.fetch_add(1);
+            }
         }
         if (!applied) {
             if (std::chrono::steady_clock::now() >= searchUntil)
@@ -205,6 +251,10 @@ std::string state() {
         ",\"wroteLast\":" + std::to_string(st.wroteLast) + ",\"wroteTotal\":" + std::to_string(st.wroteTotal) +
         ",\"deepZeroedLast\":" + std::to_string(st.deepZeroedLast) +
         ",\"deepZeroedTotal\":" + std::to_string(st.deepZeroedTotal) +
+        ",\"activeItems\":" + std::to_string(st.activeItemsLast) +
+        ",\"activeHits\":" + std::to_string(st.activeHitsLast) +
+        ",\"missingItems\":" + std::to_string(st.missingItemsLast) +
+        ",\"unmet\":" + std::to_string(st.unmetLast) +
         ",\"applying\":" + (applying ? "true" : "false") + ",\"percent\":" + std::to_string(percent) +
         ",\"applySeq\":" + std::to_string(dSeq.load() + unlock.seq) +
         ",\"stalled\":" + (pfStalled ? "true" : "false") +

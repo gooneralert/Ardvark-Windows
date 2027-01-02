@@ -575,7 +575,10 @@ struct Progress {
 
 // When progress is set, it is updated during a full scan without taking the
 // cache lock, so a status request can read it while the scan is still running.
-int setgc(const std::vector<Item>& items, Progress* progress = nullptr);
+// rescan forces a fresh full heap scan and write pass for the current tables
+// instead of the cached incremental pass (used when a Phantom Forces mod
+// target changes, so newly created live weapon tables are included at once).
+int setgc(const std::vector<Item>& items, Progress* progress = nullptr, bool rescan = false);
 
 // Number of valid hits per item of the last setgc() call with the same list
 // (0 for every item when no cache exists yet or a pass is running).
@@ -589,6 +592,12 @@ struct CacheStats {
     int valueOkLast = 0;      // hits already at the target value (last pass)
     int deepZeroedLast = 0;   // deep impulse slots zeroed (last pass)
     int deepZeroedTotal = 0;  // deep impulse slots zeroed since the cache was built
+    // Completion data for the last pass: active (non-parked) items must have
+    // hits and every active hit must hold its target after the writes.
+    int activeItemsLast = 0;  // active items in the list
+    int activeHitsLast = 0;   // valid hits of active items
+    int missingItemsLast = 0; // active items with no valid hits
+    int unmetLast = 0;        // active hits whose write failed or was not applied
     // Stage timings in milliseconds, for /pfmods/state.
     double rebuildMs = 0;     // last full rebuild
     double incrementalMs = 0; // last incremental pass

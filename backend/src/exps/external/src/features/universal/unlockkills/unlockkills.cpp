@@ -51,6 +51,7 @@ int run(bool) {
         dHits.store(hits);
         if (!applied && hits > 0) {
             applied = true;
+            dProgress.finish();
             dApplying.store(false);
             dSeq.fetch_add(1);
         }

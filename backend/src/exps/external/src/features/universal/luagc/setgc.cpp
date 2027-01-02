@@ -808,6 +808,10 @@ struct SetCache {
     // block without an entry here needs no hit-vector scan, which keeps the
     // page sweep cheap when a big heap has only a few matching tables.
     std::unordered_set<uptr> hitTables;
+    // Newly discovered pages are scanned first on the next incremental pass,
+    // so a live weapon table created mid-match is not stuck behind the whole
+    // address-ordered sweep lap.
+    std::vector<uptr> freshPages;
     // Last page checked by the budgeted incremental page sweep.
     uptr sweepNext = 0;
     std::unordered_map<uptr, Watch> watch;
@@ -824,6 +828,10 @@ struct SetCache {
     uint64_t valueOkLast = 0;
     uint64_t deepZeroedLast = 0;
     uint64_t deepZeroedTotal = 0;
+    int activeItemsLast = 0;
+    int activeHitsLast = 0;
+    int missingItemsLast = 0;
+    int unmetLast = 0;
     // Stage timings of the last rebuild / validate pass (see stats()).
     double lastRebuildMs = 0;
     double lastIncrementalMs = 0;
@@ -1019,6 +1027,10 @@ void fillStats(const SetCache& c, CacheStats& out) {
     out.valueOkLast = static_cast<int>(c.valueOkLast);
     out.deepZeroedLast = static_cast<int>(c.deepZeroedLast);
     out.deepZeroedTotal = static_cast<int>(c.deepZeroedTotal);
+    out.activeItemsLast = c.activeItemsLast;
+    out.activeHitsLast = c.activeHitsLast;
+    out.missingItemsLast = c.missingItemsLast;
+    out.unmetLast = c.unmetLast;
     out.rebuildMs = c.lastRebuildMs;
     out.incrementalMs = c.lastIncrementalMs;
     out.prepassMs = c.lastPrepassMs;
@@ -1271,7 +1283,7 @@ void addWatch(SetCache& c, uptr table, uptr page, const uint8_t* block, int64_t 
 // parseTable() accepts that dummy node for them and their hash-node walk is
 // skipped; only the array part is read.
 // Returns how many impulse slots were written to 0.
-int zeroRecoil(uptr root, std::vector<DeepTable>* out = nullptr) {
+int zeroRecoil(uptr root, std::vector<DeepTable>* out = nullptr, int* failed = nullptr) {
     thread_local std::vector<uint8_t> nodes;
     std::unordered_set<uptr> seen;
     std::vector<uptr> todo;
@@ -1281,17 +1293,28 @@ int zeroRecoil(uptr root, std::vector<DeepTable>* out = nullptr) {
     while (!todo.empty() && tables < 1024) {
         const uptr addr = todo.back();
         todo.pop_back();
-        if (!plausible(addr) || !seen.insert(addr).second)
+        if (!plausible(addr)) {
+            if (failed)
+                ++*failed;
+            continue;
+        }
+        if (!seen.insert(addr).second)
             continue;
         uint8_t b[0x30];
         Table t{};
-        if (!readBytes(addr, b, sizeof(b)) || !parseTable(b, t, true))
+        if (!readBytes(addr, b, sizeof(b)) || !parseTable(b, t, true)) {
+            if (failed)
+                ++*failed;
             continue;
+        }
         ++tables;
         if (t.sizearray > 0 && t.sizearray <= 16) {
             const size_t count = (size_t)t.sizearray;
             uint8_t arr[16 * 16];
-            if (plausible(t.array) && readBytes(t.array, arr, count * 16)) {
+            const bool arrayOk = plausible(t.array) && readBytes(t.array, arr, count * 16);
+            if (!arrayOk && failed)
+                ++*failed;
+            if (arrayOk) {
                 bool layer = count == 4;
                 for (size_t i = 0; i < 4 && layer; ++i) {
                     int32_t vtt = 0;
@@ -1312,20 +1335,33 @@ int zeroRecoil(uptr root, std::vector<DeepTable>* out = nullptr) {
                         uint8_t hdr[0x30];
                         Table now{};
                         if (!readBytes(addr, hdr, sizeof(hdr)) || !parseTable(hdr, now, true) ||
-                            now.lsz != t.lsz || now.sizearray != 4 || now.node != t.node || now.array != t.array)
+                            now.lsz != t.lsz || now.sizearray != 4 || now.node != t.node || now.array != t.array) {
+                            if (failed)
+                                ++*failed;
                             continue;
+                        }
                         uint8_t slot[16];
-                        if (!readBytes(t.array + (uptr)i * 16, slot, sizeof(slot)))
+                        if (!readBytes(t.array + (uptr)i * 16, slot, sizeof(slot))) {
+                            if (failed)
+                                ++*failed;
                             continue;
+                        }
                         int32_t tag = 0;
                         double live = 0;
                         std::memcpy(&tag, slot + 12, 4);
                         std::memcpy(&live, slot, 8);
-                        if ((tag & 0xF) != tvNumber || live == 0.0)
+                        if ((tag & 0xF) != tvNumber) {
+                            if (failed)
+                                ++*failed;
+                            continue;
+                        }
+                        if (live == 0.0)
                             continue;
                         const double zero = 0.0;
                         if (writeBytes(t.array + (uptr)i * 16, &zero, sizeof(zero)))
                             ++zeroed;
+                        else if (failed)
+                            ++*failed;
                     }
                 }
                 for (size_t i = 0; i < count; ++i) {
@@ -1341,9 +1377,14 @@ int zeroRecoil(uptr root, std::vector<DeepTable>* out = nullptr) {
             }
         }
         // Dummy nodes (inside the module) have no hash entries to walk.
-        size_t nodeBytes = 0;
-        if (inModule(t.node) || !readNodesInto(t, nodes, nodeBytes))
+        if (inModule(t.node))
             continue;
+        size_t nodeBytes = 0;
+        if (!readNodesInto(t, nodes, nodeBytes)) {
+            if (failed)
+                ++*failed;
+            continue;
+        }
         for (size_t o = 0; o + Offsets::LuauObject::node_size <= nodeBytes; o += Offsets::LuauObject::node_size) {
             int32_t vtt = 0;
             std::memcpy(&vtt, &nodes[o + Offsets::LuauObject::tv_tt], 4);
@@ -1354,13 +1395,17 @@ int zeroRecoil(uptr root, std::vector<DeepTable>* out = nullptr) {
                 todo.push_back(child);
         }
     }
+    // Stopping at the walk cap leaves reachable tables unvisited; report it so
+    // the pass does not claim completion while impulse slots can remain.
+    if (!todo.empty() && failed)
+        ++*failed;
     return zeroed;
 }
 
 // Zero impulse slots of a cached recoil root. Every cached layer table and
 // the root header are checked first; false means the structure changed and
 // the caller must walk the graph again.
-bool zeroRecoilCached(uptr rootAddr, const DeepCacheEntry& cache, int& zeroed) {
+bool zeroRecoilCached(uptr rootAddr, const DeepCacheEntry& cache, int& zeroed, int* failed = nullptr) {
     uint8_t hdr[0x30];
     Table rt{};
     if (!readBytes(rootAddr, hdr, sizeof(hdr)) || !parseTable(hdr, rt, true))
@@ -1407,6 +1452,8 @@ bool zeroRecoilCached(uptr rootAddr, const DeepCacheEntry& cache, int& zeroed) {
             const double zero = 0.0;
             if (writeBytes(cur.array + (uptr)i * 16, &zero, sizeof(zero)))
                 ++zeroed;
+            else if (failed)
+                ++*failed;
         }
     }
     return true;
@@ -1867,6 +1914,10 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
     int valid = 0;
     c.valueOkLast = 0;
     c.deepZeroedLast = 0;
+    c.activeItemsLast = 0;
+    c.activeHitsLast = 0;
+    c.missingItemsLast = 0;
+    c.unmetLast = 0;
     std::vector<uptr> deadTables;
     int64_t totalHits = 0;
     for (const Entry& e : c.entries)
@@ -1950,6 +2001,7 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
                 progress->set(std::min(seenHits, totalHits), totalHits, hitLo, hitMid);
             continue;
         }
+        ++c.activeItemsLast;
         size_t keep = 0;
         for (size_t k = 0; k < hitCount; ++k) {
             if (progress && (k & 511) == 511)
@@ -2012,10 +2064,12 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
                     // The reel table is alive but its modifier list is not
                     // readable yet (or was rebuilt); keep the hit and retry on
                     // the next call.
+                    ++c.unmetLast;
                     hits[keep++] = h;
                     continue;
                 }
                 ++c.valueOkLast;
+                ++c.activeHitsLast;
                 ++valid;
             } else if (it.deep) {
                 // Fresh roots zero in the same pass, like mac. The zeroing runs
@@ -2036,11 +2090,16 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
                     deepTasks.push_back(DeepTask{root, full ? nullptr : cached, i, full});
                 }
                 ++deepSeen;
+                ++c.activeHitsLast;
                 ++valid;
             } else {
                 const int r = writeSlot(h, it, node);
-                if (r)
+                if (r) {
                     ++c.valueOkLast;
+                    ++c.activeHitsLast;
+                } else {
+                    ++c.unmetLast;
+                }
                 if (r == 2)
                     ++wrote;
                 ++valid;
@@ -2048,6 +2107,8 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
             hits[keep++] = h;
         }
         hits.resize(keep);
+        if (hits.empty())
+            ++c.missingItemsLast;
         seenHits += (int64_t)hitCount;
         if (progress)
             progress->set(std::min(seenHits, totalHits), totalHits, hitLo, hitMid);
@@ -2059,6 +2120,7 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
     if (!deepTasks.empty()) {
         struct DeepResult {
             int zeroed = 0;
+            int failed = 0;
             bool recache = false;
             bool rootOk = false;
             Table root{};
@@ -2077,17 +2139,23 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
                 bool cachedOk = false;
                 if (!task.full && task.cached) {
                     int z = 0;
-                    if (zeroRecoilCached(task.root, *task.cached, z)) {
+                    int f = 0;
+                    if (zeroRecoilCached(task.root, *task.cached, z, &f)) {
                         res.zeroed = z;
+                        res.failed = f;
                         cachedOk = true;
                     }
                 }
                 if (!cachedOk) {
                     std::vector<DeepTable> tables;
-                    res.zeroed = zeroRecoil(task.root, &tables);
+                    int f = 0;
+                    res.zeroed = zeroRecoil(task.root, &tables, &f);
+                    res.failed = f;
                     res.recache = true;
                     uint8_t hdr[0x30];
                     res.rootOk = readBytes(task.root, hdr, sizeof(hdr)) && parseTable(hdr, res.root, true);
+                    if (!res.rootOk)
+                        ++res.failed;
                     res.tables = std::move(tables);
                 }
                 if (progress)
@@ -2124,6 +2192,7 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
             const DeepTask& task = deepTasks[ti];
             DeepResult& res = results[ti];
             zeroedTotal += (uint64_t)res.zeroed;
+            c.unmetLast += res.failed;
             if (res.recache) {
                 Entry& entry = c.entries[task.entryIndex];
                 if (res.rootOk)
@@ -2159,7 +2228,7 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
             continue;
         removeTableHits(c, table);
         CacheSink sink{c};
-        const size_t found = scanTable(sink, items, table, 0, b, c.needText, nullptr, &deadText, true);
+        const size_t found = scanTable(sink, items, table, 0, b, true, nullptr, &deadText, true);
         if (!found)
             addWatch(c, table, 0, b, nowMs);
     }
@@ -2216,7 +2285,8 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Prog
             PageSnap snap;
             snap.addr = pg.addr;
             snap.size = pg.size;
-            c.pages.emplace(pg.addr, std::move(snap));
+            if (c.pages.emplace(pg.addr, std::move(snap)).second)
+                c.freshPages.push_back(pg.addr);
         }
     }
     for (auto it = c.ptrToItem.begin(); it != c.ptrToItem.end();) {
@@ -2268,7 +2338,8 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Prog
                 PageSnap snap;
                 snap.addr = v;
                 snap.size = h.size;
-                c.pages.emplace(v, std::move(snap));
+                if (c.pages.emplace(v, std::move(snap)).second)
+                    c.freshPages.push_back(v);
             }
         }
     }
@@ -2301,7 +2372,8 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Prog
                     PageSnap snap;
                     snap.addr = p;
                     snap.size = h.size;
-                    c.pages.emplace(p, std::move(snap));
+                    if (c.pages.emplace(p, std::move(snap)).second)
+                        c.freshPages.push_back(p);
                 }
             }
             uptr next = 0;
@@ -2321,22 +2393,10 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Prog
     // start of the next pass, so a whole-heap sweep in one call made toggles
     // wait for all changed pages and tables. The sweep now takes a time
     // slice, keeps its page cursor, and continues on the next pass.
-    const auto sweepStart = std::chrono::steady_clock::now();
-    constexpr auto kSweepBudget = std::chrono::milliseconds(6);
     TextCache sweepText;
     std::vector<uint8_t> buf;
     bool foundNew = false;
-    size_t budget = c.pages.size();
-    auto it = c.pages.upper_bound(c.sweepNext);
-    while (budget-- > 0) {
-        if (it == c.pages.end()) {
-            it = c.pages.begin();
-            if (it == c.pages.end())
-                break;
-        }
-        const uptr p = it->first;
-        PageSnap& snap = it->second;
-        c.sweepNext = p;
+    auto scanPage = [&](uptr p, PageSnap& snap) -> bool {
         bool keep = true;
         PageHdr h{};
         if (!readHdr(p, h) || h.block != 0x30) {
@@ -2374,7 +2434,10 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Prog
                                 removeTableHits(c, addr);
                                 c.watch.erase(addr);
                                 CacheSink sink{c};
-                                const size_t found = scanTable(sink, items, addr, p, b, c.needText, nullptr, &sweepText, true);
+                                // Changed/new tables always match by key text as
+                                // a fallback, so a new VM or a key that was not
+                                // in ptrToItem can still collect its hits.
+                                const size_t found = scanTable(sink, items, addr, p, b, true, nullptr, &sweepText, true);
                                 if (found)
                                     foundNew = true;
                                 else
@@ -2385,6 +2448,46 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Prog
                 }
             }
         }
+        return keep;
+    };
+
+    // Scan pages that appeared since the last pass before the budgeted sweep.
+    // New weapon tables created during a match live on such pages; handling
+    // them first applies the mods now instead of after a full sweep lap.
+    if (!c.freshPages.empty()) {
+        std::vector<uptr> fresh;
+        fresh.swap(c.freshPages);
+        const auto freshStart = std::chrono::steady_clock::now();
+        constexpr auto kFreshBudget = std::chrono::milliseconds(12);
+        for (size_t fi = 0; fi < fresh.size(); ++fi) {
+            auto fit = c.pages.find(fresh[fi]);
+            if (fit != c.pages.end()) {
+                if (!scanPage(fit->first, fit->second)) {
+                    removePageHits(c, fit->first);
+                    c.pages.erase(fit);
+                }
+            }
+            if (std::chrono::steady_clock::now() - freshStart >= kFreshBudget) {
+                c.freshPages.insert(c.freshPages.end(), fresh.begin() + static_cast<ptrdiff_t>(fi + 1), fresh.end());
+                break;
+            }
+        }
+    }
+
+    const auto sweepStart = std::chrono::steady_clock::now();
+    constexpr auto kSweepBudget = std::chrono::milliseconds(6);
+    size_t budget = c.pages.size();
+    auto it = c.pages.upper_bound(c.sweepNext);
+    while (budget-- > 0) {
+        if (it == c.pages.end()) {
+            it = c.pages.begin();
+            if (it == c.pages.end())
+                break;
+        }
+        const uptr p = it->first;
+        PageSnap& snap = it->second;
+        c.sweepNext = p;
+        const bool keep = scanPage(p, snap);
         if (keep)
             ++it;
         else {
@@ -2448,27 +2551,16 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Prog
 
 } // namespace
 
-int setgc(const std::vector<Item>& items, Progress* progress) {
+int setgc(const std::vector<Item>& items, Progress* progress, bool rescan) {
     if (items.empty())
         return 0;
 
     const pid_t pid = memory::processId();
     const uptr base = memory::base();
     const uptr game = gov::game(base);
-    if (!game) {
-        if (progress)
-            progress->finish();
+    if (!game)
         return 0;
-    }
     std::lock_guard hold(setLock);
-    // Every return below ends the pass, so close the progress bar.
-    struct Finish {
-        Progress* p;
-        ~Finish() {
-            if (p)
-                p->finish();
-        }
-    } finish{progress};
 
     setCaches.erase(std::remove_if(setCaches.begin(), setCaches.end(), [&](const SetCache& c) {
         return c.pid != pid || c.base != base || c.game != game;
@@ -2520,6 +2612,16 @@ int setgc(const std::vector<Item>& items, Progress* progress) {
     if (cache->globals.empty()) {
         if (std::chrono::steady_clock::now() - cache->lastFull < std::chrono::milliseconds(500))
             return 0;
+        rebuild(*cache, items, pid, base, game, progress);
+        if (cache->globals.empty())
+            return 0;
+        return validateAndWrite(*cache, items, nowMs, progress);
+    }
+    if (rescan) {
+        // A changed mod target scans every current page and writes all hits in
+        // this pass. The caller only marks the bar complete afterwards, so a
+        // live weapon table created since the cache was built cannot be left
+        // for the incremental sweep.
         rebuild(*cache, items, pid, base, game, progress);
         if (cache->globals.empty())
             return 0;

@@ -618,3 +618,40 @@ held the bar at 100% for 900 ms, and the frontend polled every 200 ms. Changes:
   hidden. `writeFastTotal` 39,995 with 0 fallbacks. Real recoil/sway effect in
   a match was not checked by shooting; hit/write counters and bar frames are
   from the live game client.
+
+Phantom Forces late-apply and bar truth fix (Windows-only, live PF heap,
+2027-01-02): after v1.0.16 the bar could finish seconds or minutes before a
+live weapon table was patched. A target change only validated cached hits and
+treated any hit as applied, while new/changed GC pages waited for the budgeted
+page sweep. Changes:
+- `luagc::setgc(..., bool rescan)` forces a full heap rebuild + write pass
+  (`rebuild` + `validateAndWrite`) on an active target change, so all current
+  live tables are patched before completion. Turned-off mods keep their NaN
+  parked target and do not restore old values (user scope); off-only toggles
+  do not rescan.
+- `CacheStats` and `/pfmods/state` add `activeItems`, `activeHits`,
+  `missingItems`, `unmet` (last completed pass). `pfmods` only calls
+  `dProgress.finish()` and increments `applySeq` when every active item has
+  hits and `unmet == 0` (no failed bucket/slot/deep write).
+  `unlockkills` now calls `finish()` itself because `setgc` no longer calls
+  `progress->finish()` internally.
+- `zeroRecoil`/`zeroRecoilCached` count failed slot writes and
+  `zeroRecoil` also counts unreadable/unparsable reachable tables, failed
+  array reads and 1024-table walk-cap truncation as `unmet`.
+- `SetCache::freshPages` queues newly discovered pages (allPages diff and
+  chain/head diff); the incremental pass scans them first with a 12 ms budget
+  before the 6 ms address-ordered sweep. Page sweeps and dead-table rescans
+  always pass `allowText = true`, so key text fallback covers new VM/key
+  pointers.
+- Removed the nonexistent `aimfirespread` key and added `swayamp`, `swayspeed`,
+  `steadyspeed`, `breathspeed` to the sway item list.
+- Live verification (fresh PF TDM match, all mods off then PATCH all on):
+  completion ~262 ms, `wroteLast=13389`, `deepZeroedLast=25228`,
+  `activeItems=15`, `activeHits=14019`, `missingItems=0`, `unmet=0`. An
+  independent memory scan found 618 owner-mapped live templates patched: 0
+  nonzero sway/spread/timescale values and 0 nonzero recoil impulse slots.
+  Timed `aimwalkspeed_mult` 2 -> 3 completed in ~214 ms (`applySeq` ticked
+  only at completion); all 1,441 live template/copy nodes read 3, then 2
+  after restoring. Bar state showed applying=true and percent rising
+  (0..94%) before `applySeq` changed. Unlockkills enable was not run live after
+  the explicit `finish()` change; real shooting feel was not manually checked.
