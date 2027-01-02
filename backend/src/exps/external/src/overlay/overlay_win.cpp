@@ -435,6 +435,7 @@ void overlayThread(void* rbx, int index) {
         ImDrawList* list = ImGui::GetForegroundDrawList();
         float fw = static_cast<float>(width);
         float fh = static_cast<float>(height);
+        overlay::draw::pftracers(list, fw, fh);
         overlay::draw::frames(list, fw, fh, mouse);
         overlay::draw::fov(list, fw, fh, mouse);
         overlay::draw::silent(list, fw, fh, mouse);

@@ -1,3 +1,4 @@
+#include <winsock2.h>
 #include "dm.hpp"
 #include "fisch.hpp"
 #include "remote.hpp"
@@ -5,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <limits>
+#include <mutex>
 #include <tlhelp32.h>
 
 // Win32 port of the mac api.mm: process scan (Toolhelp32), clients, the
@@ -43,6 +45,35 @@ static uint16_t basePort() {
             return static_cast<uint16_t>(port);
     }
     return 6760;
+}
+
+// True when a loopback port can be bound. Windows SO_REUSEADDR lets a second
+// socket bind over a live listener, so check with an exclusive bind first.
+static bool portFree(uint16_t port) {
+    static std::once_flag once;
+    static bool winsock = false;
+    std::call_once(once, [] {
+        WSADATA data{};
+        winsock = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    });
+    if (!winsock)
+        return false;
+
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == INVALID_SOCKET)
+        return false;
+
+    BOOL exclusive = TRUE;
+    setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    bool free = bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+    closesocket(fd);
+    return free;
 }
 
 static bool creationTime(pid_t targetPid, uint64_t& sec, uint64_t& usec) {
@@ -301,6 +332,16 @@ Client::Client(const config::Data& defaults) : settings(std::make_shared<config:
             return {200, pfmods::state()};
         }
 
+        if (path == "pftracers/state") {
+            if (method != "GET")
+                return {405, {}};
+            if (!attached)
+                return {503, {}};
+
+            bind(this);
+            return {200, games::phantomforces::tracers::state()};
+        }
+
         return {405, {}};
     };
 }
@@ -351,10 +392,11 @@ void Client::clear() {
     game = 0;
     ++epoch;
 
-    std::scoped_lock hold(player.lock, npcs.lock, wall, playersLock);
+    std::scoped_lock hold(player.lock, npcs.lock, wall, playersLock, pfTracerLock);
 
     walls.reset();
     frames = {};
+    pfTracers.clear();
     fischFrames.clear();
     poses.clear();
     headshots.clear();
@@ -473,7 +515,19 @@ bool Core::update(std::vector<Process> list) {
         if (!client->attach(proc))
             return false;
 
-        if (!client->server.start(static_cast<uint16_t>(base + clients.size())))
+        // The frontend scans 6760-6775. Skip a port held by an older backend
+        // process so the new client can still connect.
+        bool listening = false;
+        for (uint16_t offset = 0; offset < 16; ++offset) {
+            uint16_t port = static_cast<uint16_t>(base + offset);
+            if (!portFree(port))
+                continue;
+
+            listening = client->server.start(port);
+            break;
+        }
+
+        if (!listening)
             return false;
 
         clients.push_back(std::move(client));

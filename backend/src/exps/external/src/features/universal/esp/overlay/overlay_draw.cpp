@@ -279,4 +279,273 @@ void frames(ImDrawList* list, float width, float height, ImVec2 mouse) {
         healths.clear();
 }
 
+namespace {
+
+struct TracerColor {
+    float r;
+    float g;
+    float b;
+};
+
+TracerColor tracerColor(const std::string& hex) {
+    if (hex.size() != 7 || hex[0] != '#')
+        return {1.0f, 1.0f, 1.0f};
+    char* end = nullptr;
+    unsigned long rgb = std::strtoul(hex.c_str() + 1, &end, 16);
+    if (!end || *end != '\0')
+        return {1.0f, 1.0f, 1.0f};
+    return {
+        static_cast<float>((rgb >> 16) & 0xff) / 255.0f,
+        static_cast<float>((rgb >> 8) & 0xff) / 255.0f,
+        static_cast<float>(rgb & 0xff) / 255.0f
+    };
+}
+
+TracerColor tracerMix(const TracerColor& a, const TracerColor& b, float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
+}
+
+TracerColor tracerHsv(double h, float s, float v) {
+    h = std::fmod(h, 1.0);
+    if (h < 0.0)
+        h += 1.0;
+    double i = std::floor(h * 6.0);
+    float f = static_cast<float>(h * 6.0 - i);
+    float p = v * (1.0f - s);
+    float q = v * (1.0f - f * s);
+    float t = v * (1.0f - (1.0f - f) * s);
+    switch (static_cast<int>(i) % 6) {
+    case 0: return {v, t, p};
+    case 1: return {q, v, p};
+    case 2: return {p, v, t};
+    case 3: return {p, q, v};
+    case 4: return {t, p, v};
+    default: return {v, p, q};
+    }
+}
+
+visual::Vec3 tracerMix(const visual::Vec3& a, const visual::Vec3& b, float t) {
+    return {
+        static_cast<float>(a.x + (b.x - a.x) * t),
+        static_cast<float>(a.y + (b.y - a.y) * t),
+        static_cast<float>(a.z + (b.z - a.z) * t)
+    };
+}
+
+visual::Vec3 tracerCross(const visual::Vec3& a, const visual::Vec3& b) {
+    return {
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x
+    };
+}
+
+bool tracerOnScreen(const visual::State& state, const visual::Vec3& world, ImVec2& out) {
+    visual::Vec2 point{};
+    if (!visual::project(state, world, point))
+        return false;
+    if (!std::isfinite(point.x) || !std::isfinite(point.y))
+        return false;
+    if (point.x < 0.0f || point.x > state.width || point.y < 0.0f || point.y > state.height)
+        return false;
+    out = ImVec2(point.x, point.y);
+    return true;
+}
+
+bool tracerClip(const visual::State& state, const visual::Vec3& from, const visual::Vec3& to, ImVec2& out) {
+    float low = 0.0f;
+    float high = 1.0f;
+    visual::Vec3 best = from;
+    ImVec2 bestPoint{};
+    bool found = false;
+    for (int i = 0; i < 10; ++i) {
+        float mid = (low + high) * 0.5f;
+        ImVec2 point{};
+        if (tracerOnScreen(state, tracerMix(from, to, mid), point)) {
+            low = mid;
+            bestPoint = point;
+            found = true;
+        } else {
+            high = mid;
+        }
+    }
+    if (found) {
+        out = bestPoint;
+        return true;
+    }
+    return tracerOnScreen(state, best, out);
+}
+
+void tracerLine(ImDrawList* list, ImVec2 a, ImVec2 b, const TracerColor& color, float alpha, float width) {
+    if (!list || alpha <= 0.004f || width <= 0.05f)
+        return;
+    const float a01 = std::clamp(alpha, 0.0f, 1.0f);
+    list->AddLine(a, b, IM_COL32(
+        static_cast<int>(std::clamp(color.r, 0.0f, 1.0f) * 255.0f + 0.5f),
+        static_cast<int>(std::clamp(color.g, 0.0f, 1.0f) * 255.0f + 0.5f),
+        static_cast<int>(std::clamp(color.b, 0.0f, 1.0f) * 255.0f + 0.5f),
+        static_cast<int>(a01 * 255.0f + 0.5f)), width);
+}
+
+} // namespace
+
+// Phantom Forces shot tracers, drawn like the Lua script: each shot fades over
+// its fade time and uses the selected trail style.
+void pftracers(ImDrawList* list, float width, float height) {
+    if (!list)
+        return;
+    const auto& cfg = config::current().pftracers;
+    if (!cfg.enabled || width <= 0.0f || height <= 0.0f)
+        return;
+    auto* client = api::current();
+    if (!client)
+        return;
+    std::vector<pftracers::Shot> shots;
+    {
+        std::lock_guard hold(client->pfTracerLock);
+        shots = client->pfTracers;
+    }
+    if (shots.empty())
+        return;
+
+    visual::State state{};
+    if (!visual::state(memory::base(), state) || state.width <= 0.0f || state.height <= 0.0f)
+        return;
+
+    const TracerColor primary = tracerColor(cfg.primaryColor);
+    const TracerColor secondary = tracerColor(cfg.secondaryColor);
+    const float sx = width / state.width;
+    const float sy = height / state.height;
+    const auto now = std::chrono::steady_clock::now();
+    const double tick = std::chrono::duration<double>(now.time_since_epoch()).count();
+    const float fadeTime = std::max(cfg.fadeTime, 0.1f);
+    constexpr double pi = 3.14159265358979323846;
+    int index = 0;
+
+    for (const auto& shot : shots) {
+        ++index;
+        float age = std::chrono::duration<float>(now - shot.at).count();
+        if (!std::isfinite(age) || age < 0.0f || age >= fadeTime)
+            continue;
+        float alpha = std::max(0.0f, 1.0f - age / fadeTime);
+        if (alpha <= 0.01f)
+            continue;
+
+        visual::Vec3 delta{shot.end.x - shot.start.x, shot.end.y - shot.start.y, shot.end.z - shot.start.z};
+        float distance = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+        if (!std::isfinite(distance) || distance < 0.0001f)
+            continue;
+        visual::Vec3 dir{delta.x / distance, delta.y / distance, delta.z / distance};
+
+        visual::Vec3 up = std::fabs(dir.y) > 0.99f ? visual::Vec3{1.0f, 0.0f, 0.0f} : visual::Vec3{0.0f, 1.0f, 0.0f};
+        visual::Vec3 right = tracerCross(dir, up);
+        if (!visual::unit(right))
+            continue;
+        visual::Vec3 trueUp = tracerCross(right, dir);
+        if (!visual::unit(trueUp))
+            continue;
+
+        float lengthFactor = std::clamp(distance / 150.0f, 0.05f, 0.75f);
+        float freqRatio = std::clamp(distance / 250.0f, 0.15f, 1.6f);
+
+        const std::string& style = cfg.style;
+        int segments = std::clamp(cfg.segments, 1, 100);
+        if (style == "Solid")
+            segments = 1;
+        else if (style == "Rope")
+            segments = std::clamp(static_cast<int>(std::floor(12.0f * freqRatio)), 8, 24);
+
+        auto wobble = [&](float t) -> visual::Vec3 {
+            double p = t;
+            if (p <= 0.0 || p >= 1.0)
+                return {0.0f, 0.0f, 0.0f};
+            double env = std::sin(p * pi);
+            double stretch = 1.0 - p * p * 0.65;
+            double ax = p * (5.0 * freqRatio) * stretch - tick * 10.0 + index;
+            double ay = p * (11.0 * freqRatio) * stretch + tick * 12.0 - index;
+            double wx = std::sin(ax) * 1.5 + std::cos(ax * 2.2) * 0.4;
+            double wy = std::cos(ay) * 1.5 + std::sin(ay * 2.2) * 0.4;
+            double scale = (1.5 + cfg.thickness * 0.5) * env * lengthFactor;
+            return {
+                static_cast<float>(right.x * wx * scale + trueUp.x * wy * scale),
+                static_cast<float>(right.y * wx * scale + trueUp.y * wy * scale),
+                static_cast<float>(right.z * wx * scale + trueUp.z * wy * scale)
+            };
+        };
+
+        for (int segment = 1; segment <= segments; ++segment) {
+            float t1 = static_cast<float>(segment - 1) / segments;
+            float t2 = static_cast<float>(segment) / segments;
+            visual::Vec3 p1 = tracerMix(shot.start, shot.end, t1);
+            visual::Vec3 p2 = tracerMix(shot.start, shot.end, t2);
+            if (style == "Rope") {
+                visual::Vec3 o1 = wobble(t1);
+                visual::Vec3 o2 = wobble(t2);
+                p1 = {p1.x + o1.x, p1.y + o1.y, p1.z + o1.z};
+                p2 = {p2.x + o2.x, p2.y + o2.y, p2.z + o2.z};
+            }
+
+            ImVec2 sp1{}, sp2{};
+            bool on1 = tracerOnScreen(state, p1, sp1);
+            bool on2 = tracerOnScreen(state, p2, sp2);
+            bool draw = false;
+            ImVec2 a{}, b{};
+            if (on1 && on2) {
+                a = sp1;
+                b = sp2;
+                draw = true;
+            } else if (on1) {
+                if (tracerClip(state, p1, p2, b)) {
+                    a = sp1;
+                    draw = true;
+                }
+            } else if (on2) {
+                if (tracerClip(state, p2, p1, a)) {
+                    b = sp2;
+                    draw = true;
+                }
+            } else {
+                visual::Vec3 mid = tracerMix(p1, p2, 0.5f);
+                ImVec2 sm{};
+                if (tracerOnScreen(state, mid, sm) && tracerClip(state, mid, p1, a) && tracerClip(state, mid, p2, b))
+                    draw = true;
+            }
+            if (!draw)
+                continue;
+
+            a.x *= sx;
+            a.y *= sy;
+            b.x *= sx;
+            b.y *= sy;
+
+            TracerColor color = tracerMix(primary, secondary, t1);
+            float thickness = cfg.thickness;
+            if (style == "Pulse") {
+                thickness = static_cast<float>(cfg.thickness * (1.0 + 0.4 * std::sin(tick * 12.0 + index + segment * 0.2)));
+            } else if (style == "Rainbow") {
+                color = tracerHsv(tick * 0.5 + static_cast<double>(t1) * 0.5, 0.85f, 1.0f);
+            } else if (style == "Flicker") {
+                color = tracerMix(primary, secondary, static_cast<float>(std::sin(tick * 15.0 + static_cast<double>(t1) * pi) * 0.5 + 0.5));
+            }
+
+            if (style == "Neon") {
+                float neon = static_cast<float>(alpha * (0.85 + 0.15 * std::sin(tick * 8.0 + index * 0.5)));
+                tracerLine(list, a, b, color, neon * 0.2f, thickness * 4.5f);
+                tracerLine(list, a, b, color, neon * 0.7f, thickness * 1.8f);
+                tracerLine(list, a, b, color, neon, thickness * 0.7f);
+            } else if (style == "Rope") {
+                float fade = (1.0f - t1) * 0.9f + 0.1f;
+                float ropeAlpha = static_cast<float>(alpha * fade * (0.8 + 0.2 * std::sin(tick * 25.0 + index * 10.0 + segment)));
+                float ropeThickness = cfg.thickness * fade;
+                tracerLine(list, a, b, color, ropeAlpha * 0.2f, ropeThickness * 4.5f);
+                tracerLine(list, a, b, color, ropeAlpha * 0.6f, ropeThickness * 1.8f);
+                tracerLine(list, a, b, color, ropeAlpha, ropeThickness * 0.7f);
+            } else {
+                tracerLine(list, a, b, color, alpha, thickness);
+            }
+        }
+    }
+}
+
 }

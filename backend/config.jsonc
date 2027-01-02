@@ -273,6 +273,17 @@
         "crosshair": "Off" // "Off", "Small", "No Crosshair"
     },
 
+    // Phantom Forces shot tracers (only active in place 292439477)
+    "pftracers": {
+        "enabled": false,
+        "style": "Rainbow", // "Solid", "Neon", "Pulse", "Rainbow", "Flicker", "Rope"
+        "fade_time": 3.0, // seconds, 0.1 - 10
+        "thickness": 2.0, // 0.5 - 10
+        "segments": 5, // 1 - 100
+        "primary_color": "#ff0040", // #rrggbb
+        "secondary_color": "#70001a" // #rrggbb
+    },
+
     "btools": {
         "enabled": false,
         "toggle": "",

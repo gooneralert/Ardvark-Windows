@@ -655,3 +655,44 @@ page sweep. Changes:
   after restoring. Bar state showed applying=true and percent rising
   (0..94%) before `applySeq` changed. Unlockkills enable was not run live after
   the explicit `finish()` change; real shooting feel was not manually checked.
+
+Phantom Forces shot tracers (ported from mac e2abaa2, Windows, 2027-01-02):
+only the tracer part of that commit was copied; its aimbot smoothness/mouse
+aim changes were left out, so the Windows aimbot code is unchanged.
+- `pftracers` config group (`enabled`, `style`, `fade_time`, `thickness`,
+  `segments`, `primary_color`, `secondary_color`) in `backend/config.jsonc` and
+  `settings.hpp`. `config.cpp` reads and clamps the values, validates PATCH
+  values (fade_time 0.1-10, thickness 0.5-10, segments 1-100, style whitelist,
+  `#rrggbb` colors), keeps fade_time/thickness as floats even when saved as
+  whole numbers, and adds the group with defaults when an older saved config
+  lacks it.
+- `games::phantomforces::tracers` worker in `phantomforces/game.cpp`:
+  detects a shot when the HUD ammo label
+  (`PlayerGui.HudScreenGui.Main.DisplayStatus.TextMagCount`) drops, starts the
+  line at the viewmodel muzzle (first non-arm BasePart with a SpecialMesh under
+  a Model child of the camera, local head fallback), ends it at the nearest
+  wall box or PF player part hit (1000 studs if none) and keeps up to 20 shots
+  for 10 s. Uses the Windows thread priority call in place of pthread QoS.
+- `wallcheck` builds wall parts while tracers are on and PF is active, ignores
+  the camera viewmodel, and adds `raycast()` / `loaded()`.
+- Overlay: `overlay::draw::pftracers` in `esp/overlay/overlay_draw.cpp` is the
+  ImGui draw-list port of the mac `drawPFTracers` (Solid, Neon, Pulse, Rainbow,
+  Flicker, Rope styles, fade, clipping, colors); `overlay_win.cpp` calls it
+  before the ESP frames and `overlay.cpp` shows the overlay while tracers are
+  on in PF.
+- API: `GET /pftracers/state` (enabled, attached, worker, round, focused,
+  label, textOffset, ammo, weapon, walls, shots, shotsTotal, lastShotAgoMs);
+  `Client::clear` clears the shot list; `http.cpp` routes the `pftracers/`
+  prefix. The same mac commit's port fallback is included: the backend takes
+  the next free port in base..base+15 (exclusive-bind check on Windows) when an
+  older backend holds the base port, and `frontend/src/utils/backend.js` skips
+  a backend whose `GET /pftracers` is not 200.
+- Frontend: the Phantom Forces tab gets a `tracers` group with shot tracers
+  switch, style dropdown, fade time, thickness, segments and two color pickers.
+- Checked: backend build, frontend `npm run build`; test backend on port 6770:
+  `GET`/`PATCH /pftracers` (valid and invalid values), `GET /pftracers/state`
+  (attached to a running Roblox client), `/export` includes the group, and a
+  second backend started with the same port took 6771 while the first held
+  6770. Not checked live: actual tracers in a PF match (the test backend was
+  attached to a non-PF place: worker=false, round=false) and the rendered
+  overlay/UI.

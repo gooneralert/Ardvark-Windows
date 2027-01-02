@@ -461,7 +461,22 @@ int run(bool background = false);
 namespace wallcheck {
 
 bool visible(const visual::Vec3& origin, const visual::Vec3& target);
+// Nearest wall box hit along a normalized ray, as a distance in studs.
+bool raycast(const visual::Vec3& origin, const visual::Vec3& direction, float maxDistance, float& distance);
+// True once the current wall part list has been read at least once.
+bool loaded();
 int run(bool background = false);
+
+}
+
+namespace pftracers {
+
+// One Phantom Forces shot line from the muzzle to the hit point.
+struct Shot {
+    visual::Vec3 start{};
+    visual::Vec3 end{};
+    std::chrono::steady_clock::time_point at{};
+};
 
 }
 

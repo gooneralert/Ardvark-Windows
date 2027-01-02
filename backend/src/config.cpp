@@ -201,6 +201,16 @@ static bool soundName(const std::string& name) {
     return true;
 }
 
+static bool hexColor(const std::string& value) {
+    if (value.size() != 7 || value[0] != '#')
+        return false;
+    for (size_t i = 1; i < value.size(); ++i) {
+        if (!std::isxdigit(static_cast<unsigned char>(value[i])))
+            return false;
+    }
+    return true;
+}
+
 static bool bindable(const std::string& group, const std::string& field) {
     if (group == "fisch")
         return field == "toggle_key" || field == "tranq_lane1" || field == "tranq_lane2" || field == "tranq_lane3" || field == "tranq_lane4" || field == "farm_pause_key" || field == "farm_stop_key";
@@ -395,6 +405,29 @@ void Data::read() {
     pfmods.crosshair = text("pfmods", "crosshair");
     if (pfmods.crosshair != "Small" && pfmods.crosshair != "No Crosshair")
         pfmods.crosshair = "Off";
+
+    pftracers.enabled = boolean("pftracers", "enabled");
+    pftracers.style = text("pftracers", "style");
+    if (pftracers.style != "Solid" && pftracers.style != "Neon" && pftracers.style != "Pulse" &&
+        pftracers.style != "Rainbow" && pftracers.style != "Flicker" && pftracers.style != "Rope")
+        pftracers.style = "Rainbow";
+    {
+        const auto& fade = fieldOf(*this, "pftracers", "fade_time");
+        float fadeValue = fade.isNumber() ? static_cast<float>(fade.asDouble()) : 3.0f;
+        pftracers.fadeTime = std::isfinite(fadeValue) ? std::clamp(fadeValue, 0.1f, 10.0f) : 3.0f;
+        const auto& thick = fieldOf(*this, "pftracers", "thickness");
+        float thickValue = thick.isNumber() ? static_cast<float>(thick.asDouble()) : 2.0f;
+        pftracers.thickness = std::isfinite(thickValue) ? std::clamp(thickValue, 0.5f, 10.0f) : 2.0f;
+        const auto& seg = fieldOf(*this, "pftracers", "segments");
+        int segValue = seg.isNumber() ? static_cast<int>(seg.asDouble()) : 5;
+        pftracers.segments = std::clamp(segValue, 1, 100);
+    }
+    pftracers.primaryColor = text("pftracers", "primary_color");
+    if (!hexColor(pftracers.primaryColor))
+        pftracers.primaryColor = "#ff0040";
+    pftracers.secondaryColor = text("pftracers", "secondary_color");
+    if (!hexColor(pftracers.secondaryColor))
+        pftracers.secondaryColor = "#70001a";
 
     btools.enabled = boolean("btools", "enabled");
     btools.tool = text("btools", "tool");
@@ -658,6 +691,18 @@ Data parse(const std::string& text) {
         radar->erase("color");
     }
 
+    if (!root.find("pftracers")) {
+        json::Value section = json::Value::object();
+        section["enabled"] = json::Value(false);
+        section["style"] = json::Value("Rainbow");
+        section["fade_time"] = json::Value(3.0);
+        section["thickness"] = json::Value(2.0);
+        section["segments"] = json::Value(5);
+        section["primary_color"] = json::Value("#ff0040");
+        section["secondary_color"] = json::Value("#70001a");
+        root["pftracers"] = std::move(section);
+    }
+
     if (json::Value* whitelist = root.find("whitelist"); whitelist && whitelist->isObject())
         whitelist->erase("radar");
 
@@ -734,10 +779,13 @@ bool updateSettings(Data& data, const std::string& group, const std::string& jso
         } else if (before.isBool()) {
             valid = after.isBool();
         } else if (before.isNumber()) {
+            // These tracer fields stay floats even when a saved whole number
+            // (like 3) was loaded as an integer.
+            bool tracerFloat = group == "pftracers" && (key == "fade_time" || key == "thickness");
             valid = after.isNumber();
             double n = valid ? after.asDouble() : 0;
             valid = valid && std::isfinite(n);
-            if (!before.isInteger()) {
+            if (tracerFloat || !before.isInteger()) {
                 valid = valid && std::abs(n) <= static_cast<double>(std::numeric_limits<float>::max());
                 if (group == "radar" && key == "roof_opacity")
                     valid = valid && n >= 0 && n <= 100;
@@ -745,6 +793,10 @@ bool updateSettings(Data& data, const std::string& group, const std::string& jso
                     valid = valid && n >= 0 && n <= 100;
                 if (group == "pfmods" && key == "aimwalkspeed_mult")
                     valid = valid && n >= 1.0 && n <= 4.0;
+                if (group == "pftracers" && key == "fade_time")
+                    valid = valid && n >= 0.1 && n <= 10.0;
+                if (group == "pftracers" && key == "thickness")
+                    valid = valid && n >= 0.5 && n <= 10.0;
                 after = json::Value(n);
             } else {
                 valid = valid && n == std::trunc(n) &&
@@ -752,6 +804,8 @@ bool updateSettings(Data& data, const std::string& group, const std::string& jso
                     n <= std::numeric_limits<int>::max();
                 if (group == "hitsounds" && key == "volume")
                     valid = valid && n >= 0 && n <= 100;
+                if (group == "pftracers" && key == "segments")
+                    valid = valid && n >= 1 && n <= 100;
                 if (valid) after = json::Value(static_cast<int>(n));
             }
         } else if (before.isString()) {
@@ -783,6 +837,10 @@ bool updateSettings(Data& data, const std::string& group, const std::string& jso
                 valid = value == "Damage" || value == "Shoot";
             if (valid && group == "pfmods" && key == "crosshair")
                 valid = value == "Off" || value == "Small" || value == "No Crosshair";
+            if (valid && group == "pftracers" && key == "style")
+                valid = value == "Solid" || value == "Neon" || value == "Pulse" || value == "Rainbow" || value == "Flicker" || value == "Rope";
+            if (valid && group == "pftracers" && (key == "primary_color" || key == "secondary_color"))
+                valid = hexColor(value);
             if (valid && group == "fisch" && key == "shake_method")
                 valid = value == "Enter spam" || value == "Click" || value == "Both" || value == "Value your client sends";
             if (valid && group == "fisch" && key == "reel_mode")

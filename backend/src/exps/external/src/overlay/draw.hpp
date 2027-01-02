@@ -16,6 +16,7 @@ void frames(ImDrawList* list, float width, float height, ImVec2 mouse);
 void fov(ImDrawList* list, float width, float height, ImVec2 mouse);
 void silent(ImDrawList* list, float width, float height, ImVec2 mouse);
 void radar(ImDrawList* list, float width, float height);
+void pftracers(ImDrawList* list, float width, float height);
 
 // Radar mouse controls (client-area coordinates).
 bool radarContains(float width, float height, ImVec2 point);
