@@ -495,8 +495,38 @@ function InfoSection({ section }) {
 
 function ProgressSection({ section }) {
     const status = usePFModsStatus(true);
-    if (!status?.applying) return null;
-    const percent = Math.max(0, Math.min(100, Math.round(Number(status.percent) || 0)));
+    const [completion, setCompletion] = useState(null);
+    const seenSeq = useRef(null);
+    const applying = Boolean(status?.applying);
+    const seq = Number(status?.applySeq) || 0;
+
+    useEffect(() => {
+        if (!status) {
+            seenSeq.current = null;
+            setCompletion(null);
+            return;
+        }
+        if (seenSeq.current === null) {
+            seenSeq.current = seq;
+            return;
+        }
+        if (seq === seenSeq.current) return;
+        seenSeq.current = seq;
+        // A pass that finished between two polls still gets a short, readable
+        // completion instead of a partial flash or nothing at all.
+        if (!applying) setCompletion(seq);
+    }, [status, seq, applying]);
+
+    useEffect(() => {
+        if (completion === null) return;
+        const timer = setTimeout(() => setCompletion(null), 150);
+        return () => clearTimeout(timer);
+    }, [completion]);
+
+    if (!applying && completion === null) return null;
+    const percent = applying
+        ? Math.max(0, Math.min(100, Math.round(Number(status?.percent) || 0)))
+        : 100;
     const done = percent >= 100;
     return (
         <div className="flex w-full min-w-0 shrink-0 flex-col gap-1.5">
@@ -506,7 +536,7 @@ function ProgressSection({ section }) {
             </div>
             <div className="relative h-2 w-full overflow-hidden rounded-full border border-stroke bg-toolbar">
                 <div
-                    className="h-full rounded-full bg-tb-button transition-[width] duration-200 ease-slow"
+                    className="h-full rounded-full bg-tb-button transition-[width] duration-75 ease-slow"
                     style={{ width: `${percent}%` }}
                 />
             </div>

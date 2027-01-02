@@ -1855,9 +1855,14 @@ void rebuild(SetCache& c, const std::vector<Item>& items, pid_t pid, uptr base, 
     c.lastPages = workPages.size();
 }
 
-int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Progress* progress = nullptr) {
+int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Progress* progress = nullptr, int progressLo = kScanHi) {
     const auto vStart = std::chrono::steady_clock::now();
     const memory::WriteStats wBefore = memory::writeStats();
+    // Map the rebuild hit/deep/write spans (70..99) onto progressLo..99, so a
+    // cached incremental pass fills 0..99 while a full rebuild keeps 70..99.
+    const int hitLo = progressLo;
+    const int hitMid = progressLo + (kHitsMid - kScanHi) * (kWriteHi - progressLo) / (kWriteHi - kScanHi);
+    const int deepHi = progressLo + (kHitsHi - kScanHi) * (kWriteHi - progressLo) / (kWriteHi - kScanHi);
     double deepMs = 0;
     int valid = 0;
     c.valueOkLast = 0;
@@ -1942,13 +1947,13 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
             valid += static_cast<int>(hitCount);
             seenHits += static_cast<int64_t>(hitCount);
             if (progress)
-                progress->set(std::min(seenHits, totalHits), totalHits, kScanHi, kHitsMid);
+                progress->set(std::min(seenHits, totalHits), totalHits, hitLo, hitMid);
             continue;
         }
         size_t keep = 0;
         for (size_t k = 0; k < hitCount; ++k) {
             if (progress && (k & 511) == 511)
-                progress->set(seenHits + (int64_t)k + 1, totalHits, kScanHi, kHitsMid);
+                progress->set(seenHits + (int64_t)k + 1, totalHits, hitLo, hitMid);
             Hit h = hits[k];
             uint8_t node[0x20];
             bool ok = readBytes(h.slot, node, sizeof(node));
@@ -2045,7 +2050,7 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
         hits.resize(keep);
         seenHits += (int64_t)hitCount;
         if (progress)
-            progress->set(std::min(seenHits, totalHits), totalHits, kScanHi, kHitsMid);
+            progress->set(std::min(seenHits, totalHits), totalHits, hitLo, hitMid);
     }
     // Deep recoil roots: zero the selected roots in parallel. Each root uses
     // its cached layer tables when they still match; otherwise the graph is
@@ -2086,7 +2091,7 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
                     res.tables = std::move(tables);
                 }
                 if (progress)
-                    progress->set(doneTasks.fetch_add(1) + 1, (int64_t)deepTasks.size(), kHitsMid, kHitsHi);
+                    progress->set(doneTasks.fetch_add(1) + 1, (int64_t)deepTasks.size(), hitMid, deepHi);
             }
         };
         const unsigned hardware = std::thread::hardware_concurrency();
@@ -2135,7 +2140,7 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
     }
     deepMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - deepStart).count();
     if (progress)
-        progress->set(1, 1, kHitsHi, kHitsHi);
+        progress->set(1, 1, deepHi, deepHi);
     c.deepPass++;
     c.wroteLast = (uint64_t)wrote;
     c.wroteTotal += (uint64_t)wrote;
@@ -2146,7 +2151,7 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
     for (size_t di = 0; di < deadTables.size(); ++di) {
         const uptr table = deadTables[di];
         if (progress && (di & 63) == 63)
-            progress->set((int64_t)di + 1, (int64_t)deadTables.size(), kHitsHi, kWriteHi);
+            progress->set((int64_t)di + 1, (int64_t)deadTables.size(), deepHi, kWriteHi);
         if (!table || !seen.insert(table).second)
             continue;
         uint8_t b[0x30];
@@ -2171,18 +2176,19 @@ int validateAndWrite(SetCache& c, const std::vector<Item>& items, int64_t nowMs,
     c.lastDeepMs = deepMs;
     c.lastDeadMs = std::chrono::duration<double, std::milli>(vEnd - deadStart).count();
     if (progress)
-        progress->set(1, 1, kHitsHi, kWriteHi);
+        progress->set(1, 1, deepHi, kWriteHi);
     return valid;
 }
 
-int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
+int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs, Progress* progress = nullptr) {
     const auto incStart = std::chrono::steady_clock::now();
     if (c.globals.empty())
         return -1;
     // Validate and write the hits of the last pass first. A mod toggled in the
     // panel is then applied in a few milliseconds instead of waiting for the
-    // globals() walk and the page sweep/rescans below to finish.
-    const int hits = validateAndWrite(c, items, nowMs);
+    // globals() walk and the page sweep/rescans below to finish. The progress
+    // bar follows this phase from 0..99 on a cached pass.
+    const int hits = validateAndWrite(c, items, nowMs, progress, 0);
 
     std::vector<uptr> current = globals();
     if (current.empty())
@@ -2434,7 +2440,7 @@ int incremental(SetCache& c, const std::vector<Item>& items, int64_t nowMs) {
         ++it;
     }
 
-    const int result = foundNew ? validateAndWrite(c, items, nowMs) : hits;
+    const int result = foundNew ? validateAndWrite(c, items, nowMs, progress, 0) : hits;
     c.needText = !allKeysKnown(c, items);
     c.lastIncrementalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - incStart).count();
     return result;
@@ -2519,7 +2525,7 @@ int setgc(const std::vector<Item>& items, Progress* progress) {
             return 0;
         return validateAndWrite(*cache, items, nowMs, progress);
     }
-    const int result = incremental(*cache, items, nowMs);
+    const int result = incremental(*cache, items, nowMs, progress);
     if (result < 0) {
         rebuild(*cache, items, pid, base, game, progress);
         if (cache->globals.empty())

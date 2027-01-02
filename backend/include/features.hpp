@@ -527,10 +527,10 @@ struct Constant {
 // Lock-free progress of one setgc() pass for the UI loading bar, stored as a
 // 0-100 percent. While a full rebuild scan runs, set() follows the scanned
 // page count over the first span; validateAndWrite() then follows the hits it
-// checks over the rest, so the bar moves through the write phase too instead
-// of sitting at 99%. finish() marks the pass complete. stamp is the time of
-// the last update, so a status request can hide a bar whose pass stopped
-// moving.
+// checks over the rest. A cached incremental pass fills 0..99 from its hit,
+// deep-recoil and dead-table work directly. finish() marks the pass complete.
+// stamp is the time of the last update, so a status request can hide a bar
+// whose pass stopped moving.
 struct Progress {
     std::atomic<int> value{0};
     std::atomic<int64_t> stamp{0};
@@ -633,6 +633,7 @@ struct Status {
     bool applying = false;
     int percent = 0;
     int hits = 0;
+    uint64_t seq = 0; // completed apply passes, for the UI completion signal
 };
 Status status();
 

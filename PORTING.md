@@ -594,3 +594,27 @@ unlockkills cold took ~4.7 s. Changes in `memory.cpp` and `setgc.cpp`:
   `writeFallbacks=0`; unlockkills cold enable dropped from ~4.7 s to ~0.23 s
   (5,441 hits). Game effect (recoil/sway visuals) was not manually checked in
   game; timings and hit/write counters are from `/pfmods/state`.
+
+Phantom Forces bar accuracy and apply wake-up (Windows-only, after the v1.0.15
+test, 2027-01-02): v1.0.15 cut the write pass to ~25 ms, but a boolean toggle
+never started the bar (`pfmods::sameItems` ignored NaN<->number parked target
+changes), cached incremental passes dropped the `Progress*`, both feature loops
+held the bar at 100% for 900 ms, and the frontend polled every 200 ms. Changes:
+- `pfmods::sameItems` now compares target values too (a parked NaN target
+  differs from a number), so every toggle or slider move starts a new pass.
+  The pfmods loop sleeps in 10 ms slices and wakes early on a change.
+- `validateAndWrite` maps its hit/deep/dead spans onto `progressLo..99` (70 for
+  a rebuild after the 0..70 page scan, 0 for an incremental pass), and
+  `incremental()` receives the `Progress*` again.
+- Removed the 900 ms hold in pfmods.cpp and unlockkills.cpp. `dSeq` counts
+  completed apply passes; `/pfmods/state` has `applySeq` (weapon mods + unlock
+  kills). The frontend polls every 50 ms, uses a 75 ms bar transition, and
+  latches a completed pass for 150 ms at 100% ("mods applied") so a pass that
+  ends between polls still shows a full finish.
+- Live PF (2027-01-02, 30-player server, 18.4k hits): toggles apply 15-80 ms
+  after PATCH, bar ends ~230-330 ms after click (was ~1 s); unlock kills enable
+  fills 0 -> 69 -> 100% over ~230 ms then completes. Captured app frames show
+  the bar mid-pass (`applying mods` 0/23/69%) and `mods applied 100%` then
+  hidden. `writeFastTotal` 39,995 with 0 fallbacks. Real recoil/sway effect in
+  a match was not checked by shooting; hit/write counters and bar frames are
+  from the live game client.

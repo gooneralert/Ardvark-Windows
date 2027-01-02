@@ -35,6 +35,7 @@ std::atomic<int> dHits{0};
 std::atomic<int> dCalls{0};
 std::atomic<int> dItems{0};
 std::atomic<bool> dApplying{false};
+std::atomic<uint64_t> dSeq{0};
 luagc::Progress dProgress;
 
 // Target of a mod that is switched off. luagc keeps the hits of a parked item
@@ -82,7 +83,7 @@ bool sameItems(const std::vector<luagc::Item>& left, const std::vector<luagc::It
         if (!a.isBool) {
             const bool aOff = std::isnan(a.num);
             const bool bOff = std::isnan(b.num);
-            if (!aOff && !bOff && a.num != b.num)
+            if (aOff != bOff || (!aOff && a.num != b.num))
                 return false;
         }
     }
@@ -92,17 +93,14 @@ bool sameItems(const std::vector<luagc::Item>& left, const std::vector<luagc::It
 } // namespace
 
 int run(bool) {
-    // After the pass for a new mod list reaches a table, keep the bar full for
-    // a moment so the panel can show it finish instead of flashing away. If no
-    // table matches (lobby, loading screen, missing key), keep the bar in the
-    // applying state for a short search window and never claim it is applied.
-    constexpr auto holdTime = std::chrono::milliseconds(900);
+    // After the pass for a new mod list reaches a table, hide the bar at once:
+    // the work is done, so there is no artificial hold. If no table matches
+    // (lobby, loading screen, missing key), keep the bar in the applying state
+    // for a short search window and never claim it is applied.
     constexpr auto searchTime = std::chrono::milliseconds(3000);
     std::vector<luagc::Item> lastItems;
     bool haveLast = false;
     bool applied = false;
-    bool holding = false;
-    std::chrono::steady_clock::time_point holdUntil{};
     std::chrono::steady_clock::time_point searchUntil{};
     while (!api::stopping()) {
         if (!api::ready() || !games::phantomforces::inPlace()) {
@@ -113,7 +111,6 @@ int run(bool) {
             lastItems.clear();
             haveLast = false;
             applied = false;
-            holding = false;
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
             continue;
         }
@@ -129,19 +126,18 @@ int run(bool) {
             lastItems.clear();
             haveLast = false;
             applied = false;
-            holding = false;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             continue;
         }
 
-        // A changed mod list (a toggle, a slider value or a new game) runs a
-        // new scan, so start the loading bar from zero for that pass.
+        // A changed mod target (a toggle, a slider value or a new game) starts
+        // the loading bar from zero for the pass that applies it. The parked
+        // NaN target counts as a target value here, unlike setgc's cache match.
         const bool changed = !haveLast || !sameItems(items, lastItems);
         if (changed) {
             lastItems = items;
             haveLast = true;
             applied = false;
-            holding = false;
             dProgress.reset();
             dApplying.store(true);
             searchUntil = std::chrono::steady_clock::now() + searchTime;
@@ -152,26 +148,30 @@ int run(bool) {
         if (!applied && hits > 0) {
             // At least one table matched, so the mods are in effect now.
             applied = true;
-            holding = false;
-            dProgress.finish();
-        }
-        if (applied) {
-            if (!holding) {
-                holding = true;
-                holdUntil = std::chrono::steady_clock::now() + holdTime;
-                dApplying.store(true);
-            } else if (dApplying.load() && std::chrono::steady_clock::now() >= holdUntil) {
-                dApplying.store(false);
-            }
-        } else if (std::chrono::steady_clock::now() >= searchUntil) {
             dApplying.store(false);
-        } else {
-            dProgress.reset();
-            dApplying.store(true);
+            dSeq.fetch_add(1);
+        }
+        if (!applied) {
+            if (std::chrono::steady_clock::now() >= searchUntil)
+                dApplying.store(false);
+            else {
+                dProgress.reset();
+                dApplying.store(true);
+            }
         }
         // One pass walks every hit, so keep it at 10 passes a second: new
         // weapon tables and fresh recoil roots are still picked up right away.
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        // Sleep in short slices and wake early when the mod targets change, so a
+        // toggle does not wait for the rest of the 100 ms.
+        for (int slice = 0; slice < 10 && !api::stopping(); ++slice) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (!api::ready())
+                break;
+            std::vector<luagc::Item> next;
+            buildItems(config::current().pfmods, next);
+            if (!sameItems(next, lastItems))
+                break;
+        }
     }
     return 0;
 }
@@ -206,6 +206,7 @@ std::string state() {
         ",\"deepZeroedLast\":" + std::to_string(st.deepZeroedLast) +
         ",\"deepZeroedTotal\":" + std::to_string(st.deepZeroedTotal) +
         ",\"applying\":" + (applying ? "true" : "false") + ",\"percent\":" + std::to_string(percent) +
+        ",\"applySeq\":" + std::to_string(dSeq.load() + unlock.seq) +
         ",\"stalled\":" + (pfStalled ? "true" : "false") +
         ",\"timings\":{\"rebuildMs\":" + std::to_string(st.rebuildMs) +
         ",\"incrementalMs\":" + std::to_string(st.incrementalMs) +

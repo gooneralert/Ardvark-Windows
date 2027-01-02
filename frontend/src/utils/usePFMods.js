@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { pfmodsState } from "./backend";
 
 // Polls /pfmods/state while the caller is mounted, for the Phantom Forces
-// loading bar. Failures (no game attached, backend busy) hide the bar.
-export function usePFModsStatus(active = true, interval = 200) {
+// loading bar. 50 ms keeps the bar in step with a fast apply pass; failures
+// (no game attached, backend busy) hide the bar.
+export function usePFModsStatus(active = true, interval = 50) {
     const [status, setStatus] = useState(null);
     useEffect(() => {
         if (!active) return;
